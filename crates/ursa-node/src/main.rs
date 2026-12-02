@@ -4,10 +4,6 @@
 //! SeaweedFS) and answers `ursa/node/1` over iroh. It never sees a key: every object is
 //! ciphertext named by its hash, and it checks each one against that name.
 
-mod server;
-mod store;
-mod uptime;
-
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 
@@ -18,8 +14,8 @@ use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::info;
 use ursa_proto::{ALPN, ClaimLink, ticket_of};
 
-use crate::server::{Node, check_claim_code, new_claim_code};
-use crate::store::{S3Config, Store};
+use ursa_node::server::{Node, check_claim_code, new_claim_code};
+use ursa_node::store::{S3Config, Store};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "An Ursa home node")]
