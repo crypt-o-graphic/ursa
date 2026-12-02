@@ -430,8 +430,10 @@ node holding the share's shards:
 A node sees only its own shard ids, not the share's other nodes. The grants go to the gateway
 and **never to the browser**.
 
-**Nodes: `get_shared`.** A new request, the only one a connection without `auth` may make
-besides `info`: `get_shared {grant, id}`. The node serves the object only if all of these hold:
+**Nodes: `share_grant` and `get_shared`.** The only requests a connection without `auth` may
+make besides `info`. `share_grant {grant}` presents a grant for the rest of the connection (the
+signature is checked once); `get_shared {share, id}` then fetches under it. The node serves the
+object only if all of these hold:
 
 - the signature is the account's, and the node stores for that account (owner or granted);
 - `grant.node` is this node, and `grant.audience` is the *connection's* endpoint id. iroh
@@ -439,7 +441,8 @@ besides `info`: `get_shared {grant, id}`. The node serves the object only if all
   but the gateway it names;
 - now is inside `not_before..expires`, and `expires` is within the longest lifetime a grant
   may have (so revocation lists stay bounded);
-- `id` is in `grant.ids`, and bytes served under this share id stay under `max_bytes`;
+- `id` is in `grant.ids`, and bytes served under this share id stay under `max_bytes` (counted
+  since the node started; a restart resets it, which the grant's expiry still bounds);
 - the share id is not revoked: `revoke_share {share_id, until_ms}` from an authenticated
   account device adds it to a list the node keeps until `until_ms`.
 
@@ -521,12 +524,15 @@ Mitigations: the reader is a small static build with no third-party scripts, a s
 `Referrer-Policy: no-referrer`, served from its own origin, and its hash is published with
 each release so it can be checked. The app is the stronger option for anyone who has it.
 
-**To build:** `ursa-core`: share secret derivations, the share manifest, grants. `ursa-proto`
-and `ursa-node`: `get_shared`, `revoke_share`, per-share byte accounting. `ursa-client`: make,
-list and revoke links (manifest, grants, registering with the gateway). A new `ursa-gateway`
-crate (HTTP + iroh, reusing the client's coded read; challenges, DPoP proof checks with a `jti`
-cache, the session store). The web reader (WebCrypto, Argon2id in wasm, service-worker
-streaming). "Copy link" in each app.
+**Built (2026-12-02):** `ursa-core::share` (the secret and its keys, the share manifest,
+grants, registration and stop); `share_grant`, `get_shared` and `revoke_share` on nodes; the
+`ursa-gateway` crate with its image, chart and `release-gateway.yml`. The gateway's API:
+`POST /api/shares` (a signed registration), `POST /api/shares/{id}/stop`, `GET /api/gateway`
+(its endpoint id, which grants name), and for the reader `POST /s/{id}/challenge`,
+`POST /s/{id}/open`, `GET /s/{id}/c/{n}`. Sessions live in the gateway's memory, so a restart
+ends them. **Still to build:** making, listing and stopping links in `ursa-client` and the apps,
+and the web reader (WebCrypto, BLAKE3 and Argon2id in wasm, service-worker streaming), which the
+gateway serves from `URSA_WEB_DIR`.
 
 ## Networking: what to keep, what to write
 

@@ -84,6 +84,12 @@ impl ShareSecret {
         self.keys_with(passphrase, PASSPHRASE_M_KIB, PASSPHRASE_T)
     }
 
+    /// [`Self::keys`] with a cheap passphrase stretch, for other crates' tests.
+    #[doc(hidden)]
+    pub fn keys_for_test(&self, passphrase: Option<&str>) -> ShareKeys {
+        self.keys_with(passphrase, 8, 1).expect("test keys")
+    }
+
     pub(crate) fn keys_with(&self, passphrase: Option<&str>, m_kib: u32, t: u32) -> Result<ShareKeys> {
         let id = self.id();
         let base = match passphrase {

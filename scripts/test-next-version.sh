@@ -68,8 +68,30 @@ commit apps/macos/Sources/App.swift "feat: mac only"
 expect macos release=true version=0.2.0 level=minor
 expect android release=false
 
-# Breaking changes, by marker and by footer.
+# The gateway follows its own crate and the core, never the node or the apps; nothing else
+# follows the gateway.
+git tag node-v0.2.1
+git tag android-v0.1.1
+git tag macos-v0.2.0
+expect gateway release=true version=0.1.0 tag=gateway-v0.1.0
+git tag gateway-v0.1.0
+commit crates/ursa-node/src/main.rs "feat: node again"
+expect gateway release=false
+commit crates/ursa-gateway/src/main.rs "feat: gateway only"
+expect gateway release=true version=0.2.0 level=minor
+expect node release=true version=0.3.0
 git tag node-v0.3.0
+expect node release=false
+expect android release=false
+expect macos release=false
+commit charts/ursa-gateway/values.yaml "fix: gateway chart"
+expect gateway release=true version=0.2.0
+git tag gateway-v0.2.0
+commit crates/ursa-core/src/lib.rs "fix: core"
+expect gateway release=true version=0.2.1 level=patch
+
+# Breaking changes, by marker and by footer.
+git tag node-v0.3.1
 commit crates/ursa-node/src/main.rs "refactor!: new wire format"
 expect node release=true version=1.0.0 level=major
 git tag node-v1.0.0

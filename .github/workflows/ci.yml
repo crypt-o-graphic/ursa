@@ -85,6 +85,9 @@ jobs:
           helm template t charts/ursa-node --set existingSecret=x --set s3.endpoint=http://s3:8333 > /dev/null
           helm template t charts/ursa-node --set existingSecret=x --set store=disk --set persistence.enabled=true \
             --set service.enabled=true > /dev/null
+          helm lint charts/ursa-gateway --strict --set existingSecret=x --set publicUrl=https://share.example
+          helm template t charts/ursa-gateway --set existingSecret=x --set publicUrl=https://share.example \
+            --set ingress.enabled=true --set ingress.host=share.example --set ingress.tlsSecretName=tls > /dev/null
 
   workflows:
     name: Workflows and scripts
