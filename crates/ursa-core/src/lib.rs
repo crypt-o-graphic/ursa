@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod folders;
 pub mod head;
 pub mod manifest;
+pub mod share;
 
 mod id;
 
