@@ -68,6 +68,8 @@ Decided 2026-11-23: we depend on neither Tahoe-LAFS nor Ente. We read both and t
 | Network / relay | observe, record for later | read content, link shards to files |
 | Someone recording today with a future quantum computer | decrypt anything protected only by classical public-key crypto | read stored or shared content |
 | A recipient you shared with | keep what they downloaded forever | read anything you did not share with them |
+| Anyone holding a share link | read the files behind that link until it expires, is used up or is revoked | learn the account, its nodes, their endpoint ids or tickets, the relay token, or any other file; dial a node; list anything |
+| The share gateway | see which link is opened when, file sizes, and which shards serve it; fetch those shards while the link lives | read content or names, act as an account, forge or widen a grant, fetch any other object |
 | A lost or stolen device | read what that device could read | keep reading new content after it is revoked |
 
 What follows from it:
@@ -346,9 +348,9 @@ The account must feel like one thing across phone, laptop and desktop.
   the recipient the album key, HPKE-wrapped to their identity key.
 - **Roles**: viewer (reads), contributor (adds to a shared album; their items are wrapped by
   the same album key, and they pay the storage for their own uploads), owner.
-- **Links**: `https://ursa.…/s#<capability>` with the key in the fragment, so the server never
-  sees it. Optional passphrase, expiry. A link for someone without the app is served by a web
-  reader (wasm, decrypts in the browser), like the Street Cryptid web build.
+- **Links**: `https://share.…/#<secret>` with the secret in the fragment, so no server sees it.
+  Optional passphrase, expiry, a use count. Opened in a browser with no account or app, through
+  the share gateway. See [Links for people without Ursa](#links-for-people-without-ursa).
 - **Controls, and what they honestly mean**:
   - *Revoke*: rotates the album key so the person gets nothing added later. They keep what they
     downloaded; the UI says so.
@@ -364,6 +366,167 @@ The account must feel like one thing across phone, laptop and desktop.
 - **Folders share like albums**: a shared folder has a folder key wrapping its manifests;
   editor/viewer roles, links and revocation work the same. An editor's uploads count against
   the editor's own storage.
+
+### Links for people without Ursa
+
+Status: design, 2026-12-02. Drive-style: send a link, the other person downloads in a browser.
+
+**The rule is least privilege.** A link is a key to *those files* and to nothing else. It
+carries no account id, no node endpoint id or ticket, no relay token, no shard id and no shard
+location, and nothing it holds can dial a node or be turned into something that can. Every
+credential below it is narrower than the one above it and dies sooner:
+
+```
+link secret S (fragment, never sent anywhere)
+ ├─ content key K      opens the share manifest          browser only
+ └─ access key A       signs a challenge to open         browser only; the gateway holds
+     │                 a session                         its public key
+     └─ session token  fetches this share's chunks,      browser → gateway, rotated every
+        + session key  each request signed (DPoP)        15 min, idle 30 min, ends with the link
+         └─ node grant fetches named shards, one node,   gateway → node, days, only from
+                       a byte budget                     the gateway's own endpoint
+```
+
+Nothing secret crosses the wire: the browser proves it holds `A` and the session key by
+signing, and neither ever leaves it.
+
+**What is in the link.** `S`, 32 random bytes, base64url, in the fragment:
+`https://share.<domain>/#<S>`. Nothing in the path or query, so nothing reaches a server log, a
+proxy or a `Referer`. From `S`, with BLAKE3 `derive_key` and separate contexts:
+
+| Derived | Context | Who sees it | Use |
+| --- | --- | --- | --- |
+| share id | `ursa v1 share id` | browser, gateway, nodes | names the share |
+| access key `A` | `ursa v1 share access` | browser only | the seed of an Ed25519 key; the gateway stores its public key and checks signatures |
+| content key `K` | `ursa v1 share content` | browser only | opens the share manifest |
+
+The derivations are one-way, so neither the share id nor `A`'s public key gives `K`. This is
+Firefox Send's design (one link secret, an HKDF-derived auth key used to sign a server
+challenge) with one change: Send's server held the auth key itself, which let anyone reading its
+database open any share; ours holds only a public key. Ed25519 is in WebCrypto in every current
+engine (Firefox 129, Safari 17, Chrome 137).
+
+**With a passphrase**, `S` is first mixed with `Argon2id(passphrase, salt = share id)` (in the
+reader's wasm; Send used 100 rounds of PBKDF2, which is too weak), and `A` and `K` come from the
+result. The gateway then rejects a wrong passphrase at `open` (rate-limited, and a few failures
+lock the share for a while) and never releases ciphertext without it, so there is nothing to
+brute-force offline.
+
+**The share manifest** is a new object sealed under `K`: for each file its name, size, mime
+and chunks as `{id, key, len}`; a folder share is a tree of them. It holds **no shard sets and
+no node ids**: where the bytes live is the gateway's business, not the recipient's. Chunk keys
+are per chunk (a keyed hash under the dedup secret), so handing them out reveals nothing about
+the account key or any chunk not listed. Thumbnails are listed the same way. Shared renditions
+(EXIF stripped, resized) are new chunks with their own keys.
+
+**Node grants.** When a link is made, the device signs, with the account key, one grant per
+node holding the share's shards:
+
+```
+{v, share_id, account, node, audience: <gateway endpoint id>,
+ not_before_ms, expires_ms, ids: [shard ids on this node], max_bytes}
+```
+
+A node sees only its own shard ids, not the share's other nodes. The grants go to the gateway
+and **never to the browser**.
+
+**Nodes: `get_shared`.** A new request, the only one a connection without `auth` may make
+besides `info`: `get_shared {grant, id}`. The node serves the object only if all of these hold:
+
+- the signature is the account's, and the node stores for that account (owner or granted);
+- `grant.node` is this node, and `grant.audience` is the *connection's* endpoint id. iroh
+  authenticates endpoint ids in the TLS handshake, so a stolen grant does nothing for anyone
+  but the gateway it names;
+- now is inside `not_before..expires`, and `expires` is within the longest lifetime a grant
+  may have (so revocation lists stay bounded);
+- `id` is in `grant.ids`, and bytes served under this share id stay under `max_bytes`;
+- the share id is not revoked: `revoke_share {share_id, until_ms}` from an authenticated
+  account device adds it to a list the node keeps until `until_ms`.
+
+The gateway never authenticates as an account and holds no device certificate, so it cannot
+`put`, `delete`, `list`, `has` or touch heads, and `info` tells it nothing account-specific.
+
+**The gateway.** Ursa infrastructure, next to the relays: its own iroh key, and the relay token
+kept server-side, never in the page. Per share it stores the sealed share manifest, `A`'s
+public key, expiry, uses left and the node grants. It does all the work the browser can't:
+reaching nodes, gathering `k` shards, decoding, checking the chunk's hash. It hands the browser
+**sealed chunks only**. It never sees `S` or `K`.
+
+**Browser sessions: bound to the browser, as long as the download needs.** A share can take
+hours to download, so a session lives as long as it is used, up to the link's expiry. That is
+safe because a session is useless away from the browser that opened it.
+
+1. **Open.** The page makes a fresh **session key**: an Ed25519 WebCrypto key created
+   non-extractable, so script can use it but no one can copy it out. It asks
+   `POST /open/challenge {share_id}` for a nonce, then sends
+   `POST /open {share_id, nonce, session public key, signature by A over all three}`.
+   The gateway checks the signature against `A`'s public key, expiry and revocation, spends one
+   use atomically, and returns the sealed share manifest and a **session token**: 128 random
+   bits, stored on the gateway as
+   `{share_id, session public key, byte budget, last used, rotated at}`.
+2. **Fetch.** `GET /c/<n>`, where `n` is a chunk's position in the share, not its id, with
+   `Authorization: DPoP <token>` and a `DPoP` proof: a JWT signed by the session key over the
+   method, the URL, the token's hash, the time and a random `jti` (RFC 9449, the OAuth standard
+   for this). The gateway rejects a proof more than 60 s old, a `jti` it has already seen in that
+   window, or a key that isn't the session's. Then it checks the budget, fetches with the grants,
+   verifies, and streams the sealed chunk (byte ranges, so a download resumes).
+3. **Decrypt.** The browser checks each chunk's id against the manifest, decrypts with WebCrypto
+   AES-256-GCM, and streams to disk through a service worker (no whole file in memory). A folder
+   downloads as a zip built in the page.
+
+**Lifetime**, enforced on the gateway, as OWASP's session guidance asks:
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Idle | 30 min without a request | a paused or abandoned download lets go; a laptop sleeping over lunch is a new open |
+| Rotation | a new token every 15 min, by a request signed with the same session key, spending no use | a token copied from a log or memory goes stale fast |
+| Absolute | the link's expiry, and never more than 7 days | every session ends, however busy |
+| Bytes | about twice the share's size | resumes and retries fit; repeat downloads don't |
+
+Revocation does not wait for any of these: the token is a lookup, not a self-contained claim, so
+the next request after "Stop sharing" or expiry is refused. The session key is kept in
+IndexedDB (a non-extractable key can be stored, not read), so a reload or a crashed tab
+continues the same session without spending a use.
+
+Tokens travel in headers, never in a URL. A **one-time link** is `uses = 1`: the first open
+spends it, the download may take as long as it needs within the limits above, and then the link
+is dead. **Expiry** is enforced twice: by the gateway, and by nodes when the grants lapse. **Stop sharing** deletes the share from the gateway (immediate) and sends
+`revoke_share` to its nodes (in case the gateway doesn't comply). The recipient keeps what they
+already downloaded; the app says so.
+
+**Friends' uplinks are not a free CDN.** Every grant has `max_bytes`; the gateway also limits
+per share and per client address. A link that is passed around runs out rather than draining
+someone's home connection.
+
+**If something leaks:**
+
+| Leaked | What it gives | What it doesn't |
+| --- | --- | --- |
+| A link | those files, until expiry, uses or revocation | anything else, or any way to reach a node |
+| A session token, or a captured request | nothing: every request needs a fresh proof from the session key, and a proof can't be replayed | the content, other shares |
+| A chunk key | that chunk's plaintext, *if* the holder also gets its ciphertext, which needs a session or `k` colluding storage hosts | any other chunk, the account key |
+| A node grant | nothing: only the gateway's endpoint can present it | |
+| The gateway's database | which shares exist, their sizes and grants; public keys can't open a share | content, names, `S`, `K`, `A` |
+| The gateway itself | metadata and ciphertext of live shares; and it could serve a reader that steals `S` from links opened while it is compromised | accounts, other objects, nodes beyond live grants |
+
+Chunk keys never change (sharing re-encrypts nothing), so a revoked recipient keeps working
+keys for what they had, which matches the threat model: they already have the plaintext. Later
+edits are new chunks with new keys.
+
+Binding has one limit, which RFC 9449 states plainly: script running *inside* the page can use
+the session key (it can't export it). So can it read `S` from the address bar. Both come down
+to the page running only its own code. The last row of the table is the same limit at its
+largest: the page that decrypts comes from a server, which is true of any web E2E design.
+Mitigations: the reader is a small static build with no third-party scripts, a strict CSP and
+`Referrer-Policy: no-referrer`, served from its own origin, and its hash is published with
+each release so it can be checked. The app is the stronger option for anyone who has it.
+
+**To build:** `ursa-core`: share secret derivations, the share manifest, grants. `ursa-proto`
+and `ursa-node`: `get_shared`, `revoke_share`, per-share byte accounting. `ursa-client`: make,
+list and revoke links (manifest, grants, registering with the gateway). A new `ursa-gateway`
+crate (HTTP + iroh, reusing the client's coded read; challenges, DPoP proof checks with a `jti`
+cache, the session store). The web reader (WebCrypto, Argon2id in wasm, service-worker
+streaming). "Copy link" in each app.
 
 ## Networking: what to keep, what to write
 
@@ -715,3 +878,9 @@ shard-to-file mappings.
 2. The fair-share ratio (1:1 suggested: place as many raw shard bytes as you host).
 3. Who may join a pool: invite-only friends (suggested), or friends-of-friends with lower
    trust?
+4. Share links: the longest a grant may live (30 days suggested), and whether a link may outlive
+   it by the owner's devices re-signing grants while one is online, or by a renewal key
+   delegated to the home node. Who runs the gateway, and on which domain.
+5. Share links: chunk ids are stable, so someone holding two links can tell when they share a
+   chunk. Accept it (suggested), or re-seal shared files under fresh keys at the cost of storing
+   them again.
