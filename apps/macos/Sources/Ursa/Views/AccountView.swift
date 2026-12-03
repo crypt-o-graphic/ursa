@@ -28,7 +28,33 @@ struct AccountView: View {
     @State private var quotaGb = 50
     @State private var confirmSignOut = false
 
+    // The body is split in three so older compilers (Xcode 16's) can type-check each part in
+    // time; as one chain of modifiers they gave up.
     var body: some View {
+        withPrompts
+        .alert(repairTitle, isPresented: Binding(get: { repairReport != nil }, set: { if !$0 { repairReport = nil } })) {
+            Button("OK") {}
+        } message: {
+            if let r = repairReport {
+                Text("\(r.files) files checked, \(r.objectsRebuilt) objects rebuilt onto live nodes\(r.unrecoverable.isEmpty ? "" : ", \(r.unrecoverable.count) lost").")
+            }
+        }
+        .confirmationDialog(forgetTitle, isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
+            Button("Forget Node", role: .destructive) {
+                if let n = forgetting { Task { await attempt { try await model.forgetNode(n.id) } } }
+            }
+        } message: {
+            Text("Your account stops using this node. Pieces stored on it are rebuilt elsewhere the next time you repair.")
+        }
+        .confirmationDialog("Sign out of this Mac?", isPresented: $confirmSignOut) {
+            Button("Sign Out", role: .destructive) { Task { await model.signOut() } }
+        } message: {
+            Text("Make sure you have your recovery words or a key file first.")
+        }
+    }
+
+    /// The page, and what it does when it appears or refreshes.
+    private var page: some View {
         Form {
             Section {
                 LabeledContent("Name", value: model.accountName)
@@ -66,7 +92,12 @@ struct AccountView: View {
         .focusedSceneValue(\.pageActions, PageActions(refresh: {
             Task { await attempt { try await model.refreshAccount(fromNodes: true); try await model.refreshPool() } }
         }))
-        .alert(request.map { "Add \($0.name)?" } ?? "", isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } })) {
+    }
+
+    /// Linking a device, and the sheets.
+    private var withPrompts: some View {
+        page
+        .alert(requestTitle, isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } })) {
             Button("It Matches: Add It") { decide(true) }
             Button("Don't Add", role: .cancel) { decide(false) }
         } message: {
@@ -81,26 +112,21 @@ struct AccountView: View {
         .sheet(isPresented: Binding(get: { invite != nil }, set: { if !$0 { invite = nil } })) {
             InviteSheet(invite: invite ?? "")
         }
-        .alert(repairReport.map { $0.unrecoverable.isEmpty ? "Library healthy" : "Some data could not be recovered" } ?? "",
-               isPresented: Binding(get: { repairReport != nil }, set: { if !$0 { repairReport = nil } })) {
-            Button("OK") {}
-        } message: {
-            if let r = repairReport {
-                Text("\(r.files) files checked, \(r.objectsRebuilt) objects rebuilt onto live nodes\(r.unrecoverable.isEmpty ? "" : ", \(r.unrecoverable.count) lost").")
-            }
-        }
-        .confirmationDialog(forgetting.map { "Forget \($0.title)?" } ?? "", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
-            Button("Forget Node", role: .destructive) {
-                if let n = forgetting { Task { await attempt { try await model.forgetNode(n.id) } } }
-            }
-        } message: {
-            Text("Your account stops using this node. Pieces stored on it are rebuilt elsewhere the next time you repair.")
-        }
-        .confirmationDialog("Sign out of this Mac?", isPresented: $confirmSignOut) {
-            Button("Sign Out", role: .destructive) { Task { await model.signOut() } }
-        } message: {
-            Text("Make sure you have your recovery words or a key file first.")
-        }
+    }
+
+    private var requestTitle: String {
+        guard let r = request else { return "" }
+        return "Add \(r.name)?"
+    }
+
+    private var repairTitle: String {
+        guard let r = repairReport else { return "" }
+        return r.unrecoverable.isEmpty ? "Library healthy" : "Some data could not be recovered"
+    }
+
+    private var forgetTitle: String {
+        guard let n = forgetting else { return "" }
+        return "Forget \(n.title)?"
     }
 
     private func attempt(_ action: () async throws -> Void) async {
