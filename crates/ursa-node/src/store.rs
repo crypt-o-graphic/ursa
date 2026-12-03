@@ -20,6 +20,16 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use ursa_core::ObjectId;
 use ursa_core::account::AccountId;
+use ursa_core::share::ShareId;
+
+/// A share link its account stopped, refused here until `until_ms` (when every grant for it has
+/// expired anyway).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevokedShare {
+    pub account: AccountId,
+    pub share: ShareId,
+    pub until_ms: i64,
+}
 
 #[derive(Clone)]
 pub enum Store {
@@ -49,6 +59,7 @@ fn head_key(account: &AccountId) -> String {
 const OWNERS_KEY: &str = "node/owners.json";
 const GRANTS_KEY: &str = "node/grants.json";
 const UPTIME_KEY: &str = "node/uptime.json";
+const REVOKED_SHARES_KEY: &str = "node/revoked-shares.json";
 
 impl Store {
     pub fn disk(root: PathBuf) -> Self {
@@ -285,6 +296,18 @@ impl Store {
 
     pub async fn set_grants(&self, grants: &BTreeMap<AccountId, u64>) -> Result<()> {
         self.put_raw(GRANTS_KEY, serde_json::to_vec_pretty(grants)?).await
+    }
+
+    /// Share links an account stopped: (account, share) and until when to refuse them.
+    pub async fn revoked_shares(&self) -> Result<Vec<RevokedShare>> {
+        match self.get_raw(REVOKED_SHARES_KEY).await? {
+            Some(b) => Ok(serde_json::from_slice(&b).context("read revoked shares")?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn set_revoked_shares(&self, revoked: &[RevokedShare]) -> Result<()> {
+        self.put_raw(REVOKED_SHARES_KEY, serde_json::to_vec_pretty(revoked)?).await
     }
 
     pub async fn uptime(&self) -> Result<crate::uptime::Uptime> {

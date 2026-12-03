@@ -59,6 +59,8 @@ cargo build --locked -p ursa-ffi --features cli --bin uniffi-bindgen
 gen="$(mktemp -d)"
 trap 'rm -rf "$gen"' EXIT
 "$target_dir/debug/uniffi-bindgen" generate --library "${libs[0]}" --language swift --out-dir "$gen"
+# Sources/UrsaFFI holds only the generated file, which git ignores, so a fresh checkout lacks it.
+mkdir -p "$app/Sources/ursa_ffiFFI" "$app/Sources/UrsaFFI"
 cp "$gen/ursa_ffiFFI.h" "$app/Sources/ursa_ffiFFI/ursa_ffiFFI.h"
 cp "$gen/ursa_ffi.swift" "$app/Sources/UrsaFFI/ursa_ffi.swift"
 

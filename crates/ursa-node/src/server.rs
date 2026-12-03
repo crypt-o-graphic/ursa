@@ -1,6 +1,6 @@
 //! The node's side of `ursa/node/2`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -8,11 +8,13 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
+use ursa_core::ObjectId;
 use ursa_core::account::AccountId;
 use ursa_core::head::Head;
+use ursa_core::share::{CLOCK_SKEW_MS, MAX_GRANT_MS, ShareGrant, ShareId};
 use ursa_proto::{GrantInfo, MAX_OBJECT, NodeInfo, Request, Response, Role, read_body, read_header, write_header};
 
-use crate::store::Store;
+use crate::store::{RevokedShare, Store};
 use crate::uptime::{HEARTBEAT_MS, Uptime};
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,29 @@ struct Inner {
     /// size of its own, so without this an S3 node reports none and devices treat it as
     /// unbounded; on disk it caps the filesystem's own size.
     capacity: Option<u64>,
+    /// Shares their accounts stopped, and until when they are refused.
+    revoked: RwLock<HashMap<(AccountId, ShareId), i64>>,
+    /// Bytes served under each share since the node started (checked against the grant's cap).
+    served: Mutex<HashMap<(AccountId, ShareId), u64>>,
+}
+
+/// Most share grants one connection may hold at once.
+const MAX_GRANTS_PER_CONNECTION: usize = 64;
+
+/// What a connection has established: an account (after `auth`), and the share grants it has
+/// presented (the gateway's connections have only those).
+#[derive(Default)]
+struct Session {
+    account: Option<AccountId>,
+    shares: HashMap<ShareId, Arc<Presented>>,
+}
+
+/// A grant that checked out when it was presented.
+struct Presented {
+    account: AccountId,
+    ids: HashSet<ObjectId>,
+    max_bytes: u64,
+    expires_ms: i64,
 }
 
 impl std::fmt::Debug for Inner {
@@ -48,6 +73,14 @@ impl Node {
         let owners = store.owners().await?;
         let grants = store.grants().await?;
         let usage = store.usage().await?;
+        let now = now_ms();
+        let revoked = store
+            .revoked_shares()
+            .await?
+            .into_iter()
+            .filter(|r| r.until_ms > now)
+            .map(|r| ((r.account, r.share), r.until_ms))
+            .collect();
         info!(owners = owners.len(), grants = grants.len(), accounts_with_data = usage.len(), "store opened");
         let mut uptime = store.uptime().await?;
         uptime.start(now_ms());
@@ -63,6 +96,8 @@ impl Node {
                 heads: Mutex::new(()),
                 uptime: Mutex::new(uptime),
                 capacity: None,
+                revoked: RwLock::new(revoked),
+                served: Mutex::new(HashMap::new()),
             }),
         };
         // Extend the current span once a minute, so a stop shows as a gap.
@@ -153,10 +188,89 @@ impl Node {
         }
     }
 
+    async fn is_revoked(&self, account: &AccountId, share: &ShareId) -> bool {
+        self.inner.revoked.read().await.get(&(*account, *share)).is_some_and(|until| *until > now_ms())
+    }
+
+    /// Checks a share grant and keeps it for the rest of the connection.
+    async fn present(&self, who: &str, session: &Mutex<Session>, grant: &ShareGrant) -> Response {
+        let b = &grant.body;
+        if let Err(e) = grant.check(&self.inner.node_id, who, now_ms()) {
+            warn!(%who, share = %b.share.short(), "share grant refused: {e}");
+            return Response::err(e);
+        }
+        let account = b.account.id;
+        if self.role(&account).await.0 == Role::None {
+            return Response::err("this node does not store for that account");
+        }
+        if self.is_revoked(&account, &b.share).await {
+            return Response::err("this share was stopped");
+        }
+        let mut s = session.lock().await;
+        if !s.shares.contains_key(&b.share) && s.shares.len() >= MAX_GRANTS_PER_CONNECTION {
+            return Response::err("too many share grants on one connection");
+        }
+        s.shares.insert(
+            b.share,
+            Arc::new(Presented {
+                account,
+                ids: b.ids.iter().copied().collect(),
+                max_bytes: b.max_bytes,
+                expires_ms: b.expires_ms,
+            }),
+        );
+        debug!(%who, account = %account.short(), share = %b.share.short(), objects = b.ids.len(), "share grant");
+        Response::ok()
+    }
+
+    /// Serves an object under a grant presented on this connection, if it is still good.
+    async fn get_shared(
+        &self,
+        session: &Mutex<Session>,
+        send: &mut SendStream,
+        share: ShareId,
+        id: ObjectId,
+    ) -> Result<()> {
+        let Some(p) = session.lock().await.shares.get(&share).cloned() else {
+            return reply(send, &Response::err("present a grant for this share first")).await;
+        };
+        // Checked again on every request: the grant may have lapsed, the share been stopped or the
+        // account lost its space since it was presented.
+        let refusal = if now_ms() >= p.expires_ms {
+            Some("the grant has expired".to_string())
+        } else if !p.ids.contains(&id) {
+            Some(format!("the grant does not cover {id}"))
+        } else if self.is_revoked(&p.account, &share).await {
+            Some("this share was stopped".to_string())
+        } else if self.role(&p.account).await.0 == Role::None {
+            Some("this node does not store for that account".to_string())
+        } else {
+            None
+        };
+        if let Some(e) = refusal {
+            return reply(send, &Response::err(e)).await;
+        }
+        let Some(body) = self.inner.store.get(&p.account, &id).await? else {
+            return reply(send, &Response::err(format!("no object {id}"))).await;
+        };
+        {
+            let mut served = self.inner.served.lock().await;
+            let used = served.entry((p.account, share)).or_default();
+            if *used + body.len() as u64 > p.max_bytes {
+                return reply(send, &Response::err("the share's byte budget here is spent")).await;
+            }
+            *used += body.len() as u64;
+        }
+        write_header(send, &Response { len: Some(body.len() as u64), ..Response::ok() }).await?;
+        send.write_all(&body).await?;
+        send.finish()?;
+        Ok(())
+    }
+
     async fn handle(
         &self,
         who: &str,
-        session: &Mutex<Option<AccountId>>,
+        session: &Mutex<Session>,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
@@ -167,7 +281,7 @@ impl Node {
         match &req {
             Request::Auth { cert } => {
                 let resp = if cert.verify_for(who) {
-                    *session.lock().await = Some(cert.account.id);
+                    session.lock().await.account = Some(cert.account.id);
                     debug!(%who, account = %cert.account.id.short(), "authenticated");
                     Response::ok()
                 } else {
@@ -177,19 +291,26 @@ impl Node {
                 return reply(send, &resp).await;
             }
             Request::Info => {
-                let account = *session.lock().await;
+                let account = session.lock().await.account;
                 return reply(send, &Response { info: Some(self.info(account.as_ref()).await), ..Response::ok() })
                     .await;
             }
+            Request::ShareGrant { grant } => {
+                let resp = self.present(who, session, grant).await;
+                return reply(send, &resp).await;
+            }
+            Request::GetShared { share, id } => return self.get_shared(session, send, *share, *id).await,
             _ => {}
         }
-        let Some(account) = *session.lock().await else {
+        let Some(account) = session.lock().await.account else {
             return reply(send, &Response::err("authenticate first")).await;
         };
         let (role, quota) = self.role(&account).await;
 
         let resp = match req {
-            Request::Auth { .. } | Request::Info => unreachable!(),
+            Request::Auth { .. } | Request::Info | Request::ShareGrant { .. } | Request::GetShared { .. } => {
+                unreachable!()
+            }
             Request::Claim { code } => {
                 if !constant_time_eq(code.as_bytes(), self.inner.claim_code.as_bytes()) {
                     warn!(%who, "claim with a wrong code");
@@ -232,6 +353,26 @@ impl Node {
                 }
             }
             _ if role == Role::None => Response::err("this node has not granted your account any space"),
+            Request::RevokeShare { share } => {
+                let now = now_ms();
+                let mut revoked = self.inner.revoked.write().await;
+                let mut next = revoked.clone();
+                next.retain(|_, until| *until > now);
+                // Every grant for it ends by then (`ShareGrant::check`).
+                next.insert((account, share), now + MAX_GRANT_MS + CLOCK_SKEW_MS);
+                let list: Vec<RevokedShare> = next
+                    .iter()
+                    .map(|((account, share), until_ms)| RevokedShare {
+                        account: *account,
+                        share: *share,
+                        until_ms: *until_ms,
+                    })
+                    .collect();
+                store.set_revoked_shares(&list).await?;
+                *revoked = next;
+                info!(account = %account.short(), share = %share.short(), "share stopped");
+                Response::ok()
+            }
             Request::Put { id, len } => {
                 if len > MAX_OBJECT {
                     Response::err(format!("object of {len} bytes exceeds {MAX_OBJECT}"))
@@ -331,7 +472,7 @@ impl ProtocolHandler for Node {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let who = conn.remote_id().to_string();
         debug!(%who, "connection");
-        let session: Arc<Mutex<Option<AccountId>>> = Arc::new(Mutex::new(None));
+        let session: Arc<Mutex<Session>> = Arc::new(Mutex::new(Session::default()));
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
                 Ok(s) => s,
@@ -409,5 +550,150 @@ mod tests {
         assert_eq!(space(Some((2000 * G, 800 * G)), Some(500 * G), 100 * G), Some((500 * G, 400 * G)));
         // The disk is fuller than the cap allows for.
         assert_eq!(space(Some((2000 * G, 50 * G)), Some(500 * G), 100 * G), Some((500 * G, 50 * G)));
+    }
+
+    mod shares {
+        use iroh::endpoint::{RelayMode, presets};
+        use iroh::protocol::Router;
+        use iroh::{Endpoint, EndpointAddr};
+        use ursa_core::ObjectId;
+        use ursa_core::account::{Account, DeviceCert};
+        use ursa_core::share::{GrantBody, ShareGrant, ShareId, ShareSecret};
+        use ursa_proto::{ALPN, NodeClient};
+
+        use crate::server::{Node, now_ms};
+        use crate::store::Store;
+
+        const CODE: &str = "test-claim-code-0123456789";
+
+        async fn endpoint() -> Endpoint {
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap()
+        }
+
+        struct World {
+            node_id: String,
+            addr: EndpointAddr,
+            _router: Router,
+            owner: Account,
+            device: NodeClient,
+            _device_ep: Endpoint,
+        }
+
+        async fn world() -> World {
+            let dir = std::env::temp_dir().join(format!("ursa-share-test-{}", crate::server::new_claim_code()));
+            let ep = endpoint().await;
+            let node_id = ep.id().to_string();
+            let node = Node::new(Store::disk(dir), node_id.clone(), CODE.into()).await.unwrap();
+            let router = Router::builder(ep.clone()).accept(ALPN, node).spawn();
+            let addr = ep.addr();
+
+            let owner = Account::generate();
+            let device_ep = endpoint().await;
+            let cert = DeviceCert::issue(&owner, &device_ep.id().to_string(), "test", "test", now_ms());
+            let device = NodeClient::connect(&device_ep, addr.clone(), &cert).await.unwrap();
+            device.claim(CODE).await.unwrap();
+            World { node_id, addr, _router: router, owner, device, _device_ep: device_ep }
+        }
+
+        fn grant(w: &World, share: ShareId, audience: &str, ids: Vec<ObjectId>, max_bytes: u64) -> ShareGrant {
+            let now = now_ms();
+            ShareGrant::issue(
+                &w.owner,
+                GrantBody {
+                    v: 0,
+                    share,
+                    account: w.owner.public().clone(),
+                    node: w.node_id.clone(),
+                    audience: audience.into(),
+                    not_before_ms: now - 1000,
+                    expires_ms: now + 3_600_000,
+                    ids,
+                    max_bytes,
+                },
+            )
+        }
+
+        async fn refused<T: std::fmt::Debug>(r: anyhow::Result<T>, why: &str) {
+            let e = format!("{:#}", r.expect_err(why));
+            assert!(e.contains(why), "expected {why:?}, got {e:?}");
+        }
+
+        #[tokio::test]
+        async fn a_gateway_gets_exactly_what_its_grant_names() {
+            let w = world().await;
+            let (x, y) = (b"shard x".to_vec(), b"shard y, not shared".to_vec());
+            let (xid, yid) = (ObjectId::of(&x), ObjectId::of(&y));
+            w.device.put(xid, &x).await.unwrap();
+            w.device.put(yid, &y).await.unwrap();
+            let share = ShareSecret::generate().id();
+
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
+            refused(gw.get_shared(share, xid).await, "present a grant").await;
+
+            gw.share_grant(&grant(&w, share, &gw_ep.id().to_string(), vec![xid], 2 * x.len() as u64)).await.unwrap();
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+            refused(gw.get_shared(share, yid).await, "does not cover").await;
+            // Nothing an account could do.
+            refused(gw.get(xid).await, "authenticate first").await;
+            refused(gw.list().await, "authenticate first").await;
+            refused(gw.head_get().await, "authenticate first").await;
+
+            // The byte budget: twice the share, then no more.
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+            refused(gw.get_shared(share, xid).await, "budget").await;
+        }
+
+        #[tokio::test]
+        async fn a_stolen_grant_is_useless_elsewhere() {
+            let w = world().await;
+            let x = b"shard x".to_vec();
+            let xid = ObjectId::of(&x);
+            w.device.put(xid, &x).await.unwrap();
+            let share = ShareSecret::generate().id();
+            let gw_ep = endpoint().await;
+            let g = grant(&w, share, &gw_ep.id().to_string(), vec![xid], 1 << 20);
+
+            let thief_ep = endpoint().await;
+            let thief = NodeClient::connect_anonymous(&thief_ep, w.addr.clone()).await.unwrap();
+            refused(thief.share_grant(&g).await, "another endpoint").await;
+            refused(thief.get_shared(share, xid).await, "present a grant").await;
+
+            // Nor can it widen one.
+            let mut wider = grant(&w, share, &thief_ep.id().to_string(), vec![xid], 1 << 20);
+            wider.body.max_bytes = u64::MAX;
+            refused(thief.share_grant(&wider).await, "signature").await;
+        }
+
+        #[tokio::test]
+        async fn stopping_a_share_cuts_off_a_live_gateway() {
+            let w = world().await;
+            let x = b"shard x".to_vec();
+            let xid = ObjectId::of(&x);
+            w.device.put(xid, &x).await.unwrap();
+            let share = ShareSecret::generate().id();
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
+            let g = grant(&w, share, &gw_ep.id().to_string(), vec![xid], 1 << 20);
+            gw.share_grant(&g).await.unwrap();
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+
+            w.device.revoke_share(share).await.unwrap();
+            refused(gw.get_shared(share, xid).await, "stopped").await;
+            refused(gw.share_grant(&g).await, "stopped").await;
+            // An anonymous connection cannot stop anything.
+            refused(gw.revoke_share(share).await, "authenticate first").await;
+        }
+
+        #[tokio::test]
+        async fn grants_from_strangers_are_refused() {
+            let w = world().await;
+            let stranger = Account::generate();
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
+            let mut g = grant(&w, ShareSecret::generate().id(), &gw_ep.id().to_string(), vec![ObjectId::of(b"x")], 1);
+            g = ShareGrant::issue(&stranger, g.body);
+            refused(gw.share_grant(&g).await, "does not store for that account").await;
+        }
     }
 }

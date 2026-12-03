@@ -340,7 +340,7 @@ impl KeyFile {
     }
 }
 
-fn stretch(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<[u8; 32]> {
+pub(crate) fn stretch(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<[u8; 32]> {
     let params = argon2::Params::new(m_kib, t, p, Some(32)).map_err(|_| Error::Malformed("argon2 parameters"))?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut out = [0u8; 32];
