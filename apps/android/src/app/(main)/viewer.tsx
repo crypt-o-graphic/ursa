@@ -8,6 +8,7 @@ import { errorText, type LibraryItem } from 'ursa-core';
 
 import { fetchFile, openFile, saveFile, shareFile } from '@/core/files';
 import { remove, useLibrary } from '@/core/library';
+import { setShareTarget } from '@/core/shares';
 import { useThumb } from '@/core/thumbs';
 import { bytes, dateTime, isMedia } from '@/format';
 import { useTheme } from '@/theme';
@@ -86,6 +87,14 @@ export default function Viewer() {
             ) : (
               <>
                 <Action icon="share" label="Share" onPress={() => act(shareFile)} />
+                <Action
+                  icon="link"
+                  label="Link"
+                  onPress={() => {
+                    setShareTarget({ fileIds: [current.fileId], folderIds: [], label: current.name });
+                    router.push('/share');
+                  }}
+                />
                 <Action icon="download" label="Save" onPress={() => act(saveFile)} />
                 {current.mime.startsWith('video/') ? <Action icon="play-arrow" label="Play" onPress={() => act(openFile)} /> : null}
                 <Action

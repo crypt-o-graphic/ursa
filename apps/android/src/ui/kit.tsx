@@ -369,6 +369,37 @@ export function Fab({ icon, label, onPress, bottom = 16 }: { icon: IconName | st
   );
 }
 
+/** A Material 3 filter chip. */
+export function Chip({ label, selected, onPress }: { label: string; selected: boolean; onPress: () => void }) {
+  const { c } = useTheme();
+  return (
+    <View style={{ borderRadius: 8, overflow: 'hidden' }}>
+      <Pressable
+        onPress={onPress}
+        android_ripple={{ color: withAlpha(c.onSurface, 0.12) }}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        style={{
+          height: 32,
+          paddingHorizontal: selected ? 8 : 16,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          borderRadius: 8,
+          backgroundColor: selected ? c.secondaryContainer : 'transparent',
+          borderWidth: selected ? 0 : 1,
+          borderColor: c.outlineVariant,
+        }}
+      >
+        {selected ? <Icon name="check" size={18} color={c.onSecondaryContainer} /> : null}
+        <Txt role="labelLarge" color={selected ? c.onSecondaryContainer : c.onSurfaceVariant}>
+          {label}
+        </Txt>
+      </Pressable>
+    </View>
+  );
+}
+
 export type SheetAction = { icon: IconName | string; label: string; onPress: () => void; danger?: boolean };
 
 /** A Material 3 modal bottom sheet of actions. */

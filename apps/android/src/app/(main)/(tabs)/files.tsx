@@ -1,5 +1,5 @@
 import { FlashList } from '@shopify/flash-list';
-import { useFocusEffect } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
 import { Alert, BackHandler, Modal, Pressable, RefreshControl, ScrollView, View } from 'react-native';
 import { type Edit, errorText, type FolderEntry, type LibraryItem } from 'ursa-core';
@@ -7,9 +7,10 @@ import { type Edit, errorText, type FolderEntry, type LibraryItem } from 'ursa-c
 import { openFile, saveFile, shareFile } from '@/core/files';
 import { editTree, loadLibrary, remove, subtree, useLibrary } from '@/core/library';
 import { pickFiles } from '@/core/pick';
+import { setShareTarget } from '@/core/shares';
 import { bytes, dayLabel, fileIcon, isMedia } from '@/format';
 import { useTheme } from '@/theme';
-import { Button, Empty, Fab, Field, Icon, IconButton, ListRow, Notice, Progress, Sheet, TopBar, Txt, withAlpha } from '@/ui/kit';
+import { Button, Chip, Empty, Fab, Field, Icon, IconButton, ListRow, Notice, Progress, Sheet, TopBar, Txt, withAlpha } from '@/ui/kit';
 import { BackupButton, UploadStrip } from '@/ui/upload-status';
 
 type Sort = 'added' | 'name' | 'size';
@@ -128,6 +129,11 @@ export default function Files() {
     );
   }
 
+  function shareLink(t: Target) {
+    setShareTarget(t.kind === 'folder' ? { fileIds: [], folderIds: [t.folder.id], label: t.folder.name } : { fileIds: [t.item.fileId], folderIds: [], label: t.item.name });
+    router.push('/share');
+  }
+
   const crumbs = useMemo(() => {
     const chain: FolderEntry[] = [];
     for (let at = here; at; at = folders.find((f) => f.id === at?.parent) ?? null) chain.unshift(at);
@@ -218,6 +224,7 @@ export default function Files() {
             : menu.kind === 'folder'
               ? [
                   { icon: 'folder-open', label: 'Open', onPress: () => setDir(menu.folder.id) },
+                  { icon: 'link', label: 'Share link', onPress: () => shareLink(menu) },
                   { icon: 'drive-file-rename-outline', label: 'Rename', onPress: () => rename(menu) },
                   { icon: 'drive-file-move', label: 'Move to…', onPress: () => setMoving(menu) },
                   { icon: 'delete-outline', label: 'Delete', danger: true, onPress: () => confirmDelete(menu) },
@@ -225,6 +232,7 @@ export default function Files() {
               : [
                   { icon: 'open-in-new', label: 'Open', onPress: () => act(menu.item, openFile) },
                   { icon: 'share', label: 'Share', onPress: () => act(menu.item, shareFile) },
+                  { icon: 'link', label: 'Share link', onPress: () => shareLink(menu) },
                   { icon: 'download', label: 'Save to this phone', onPress: () => act(menu.item, saveFile) },
                   { icon: 'drive-file-rename-outline', label: 'Rename', onPress: () => rename(menu) },
                   { icon: 'drive-file-move', label: 'Move to…', onPress: () => setMoving(menu) },
@@ -362,36 +370,5 @@ function FileRow({ item, progress, onPress, onMore }: { item: LibraryItem; progr
       </View>
       <IconButton icon="more-vert" label={`More for ${item.name}`} onPress={onMore} />
     </Pressable>
-  );
-}
-
-/** A Material 3 filter chip. */
-function Chip({ label, selected, onPress }: { label: string; selected: boolean; onPress: () => void }) {
-  const { c } = useTheme();
-  return (
-    <View style={{ borderRadius: 8, overflow: 'hidden' }}>
-      <Pressable
-        onPress={onPress}
-        android_ripple={{ color: withAlpha(c.onSurface, 0.12) }}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        style={{
-          height: 32,
-          paddingHorizontal: selected ? 8 : 16,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 8,
-          borderRadius: 8,
-          backgroundColor: selected ? c.secondaryContainer : 'transparent',
-          borderWidth: selected ? 0 : 1,
-          borderColor: c.outlineVariant,
-        }}
-      >
-        {selected ? <Icon name="check" size={18} color={c.onSecondaryContainer} /> : null}
-        <Txt role="labelLarge" color={selected ? c.onSecondaryContainer : c.onSurfaceVariant}>
-          {label}
-        </Txt>
-      </Pressable>
-    </View>
   );
 }

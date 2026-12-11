@@ -19,6 +19,8 @@ import uniffi.ursa_ffi.LibraryItem
 import uniffi.ursa_ffi.OfferListener
 import uniffi.ursa_ffi.PoolNode
 import uniffi.ursa_ffi.ProgressListener
+import uniffi.ursa_ffi.ShareLinkInfo
+import uniffi.ursa_ffi.ShareRequest
 import uniffi.ursa_ffi.Status
 import uniffi.ursa_ffi.UploadRequest
 import uniffi.ursa_ffi.UrsaCore
@@ -247,6 +249,37 @@ class UrsaCoreModule : Module() {
       Unit
     }
 
+    /** The account's share links, newest first. */
+    AsyncFunction("shares") Coroutine { -> call { core.shares().map { it.toMap() } } }
+
+    /** Makes a share link; `request` as `ShareRequest` in index.ts. */
+    AsyncFunction("share") Coroutine { request: Map<String, Any?> ->
+      val share =
+        ShareRequest(
+          fileIds = (request["fileIds"] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+          folderIds = (request["folderIds"] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+          name = request["name"] as? String ?: "",
+          expiresInMs = (request["expiresInMs"] as? Number)?.toLong() ?: throw UrsaCoreException("the link needs an expiry"),
+          uses = (request["uses"] as? Number)?.toInt()?.toUInt(),
+          passphrase = (request["passphrase"] as? String)?.takeIf { it.isNotEmpty() },
+        )
+      call { core.share(share).toMap() }
+    }
+
+    /** Stops a share link everywhere it can, and forgets it. */
+    AsyncFunction("stopShare") Coroutine { id: String ->
+      call {
+        val r = core.stopShare(id)
+        mapOf("gateway" to r.gateway, "homeNodes" to r.homeNodes.toInt(), "nodes" to r.nodes.toInt())
+      }
+    }
+
+    /** The gateway new links are made with; null: none is set up. */
+    AsyncFunction("shareGateway") Coroutine { -> call { core.shareGateway() } }
+
+    /** Sets the gateway for new links, after checking it answers; null: the built-in one. */
+    AsyncFunction("setShareGateway") Coroutine { url: String? -> call { core.setShareGateway(url) } }
+
     AsyncFunction("repair") Coroutine { task: String ->
       call {
         val r = core.repair(progress(task))
@@ -359,6 +392,21 @@ private fun PoolNode.toMap() =
     "version" to version,
     "backend" to backend,
     "error" to error,
+  )
+
+private fun ShareLinkInfo.toMap() =
+  mapOf(
+    "id" to id,
+    "url" to url,
+    "name" to name,
+    "createdMs" to createdMs.toDouble(),
+    "expiresMs" to expiresMs.toDouble(),
+    "uses" to uses?.toInt(),
+    "passphrase" to passphrase,
+    "files" to files.toInt(),
+    "bytes" to bytes.toDouble(),
+    "madeOn" to madeOn,
+    "expired" to expired,
   )
 
 /** What Android knows about a file that the core does not. */
