@@ -278,6 +278,7 @@ final class AppModel {
         LocalStore.forgetAccountKey()
         items = []
         folders = []
+        shares = []
         pool = []
         connected = false
         try? await refreshAccount()
@@ -565,6 +566,46 @@ final class AppModel {
         return url
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Share links: files opened in a browser, through the account's gateway, by someone with no
+    // account.
+
+    /// The account's links, newest first, as `refreshShares` last read them.
+    private(set) var shares: [ShareLinkInfo] = []
+
+    func refreshShares() async throws {
+        shares = try await core.shares()
+    }
+
+    /// Makes a link for these files and folders (everything in them).
+    func share(files: [String], folders: [String], name: String, expiresIn: Duration,
+               uses: UInt32?, passphrase: String?) async throws -> ShareLinkInfo {
+        let ms = expiresIn.components.seconds * 1000
+        let link = try await core.share(request: ShareRequest(
+            fileIds: files, folderIds: folders,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            expiresInMs: ms, uses: uses,
+            passphrase: passphrase.flatMap { $0.isEmpty ? nil : $0 }
+        ))
+        shares.removeAll { $0.id == link.id }
+        shares.insert(link, at: 0)
+        return link
+    }
+
+    /// Stops a link everywhere it can; it is gone from the account either way.
+    func stopShare(_ id: String) async throws -> StopShareReport {
+        let report = try await core.stopShare(id: id)
+        shares.removeAll { $0.id == id }
+        try? await refreshShares()
+        return report
+    }
+
+    /// The gateway new links are made with; nil: none is set up.
+    func shareGateway() async throws -> String? { try await core.shareGateway() }
+
+    /// Sets the gateway, after the core checked it answers; nil: the built-in one.
+    func setShareGateway(_ url: String?) async throws { try await core.setShareGateway(url: url) }
+
     /// Runs a UI action and turns a failure into the banner.
     func attempt(_ action: () async throws -> Void) async {
         do { try await action() } catch { self.error = describe(error) }
@@ -592,6 +633,13 @@ extension LibraryFile: Identifiable {
 }
 
 extension FolderEntry: Identifiable {}
+
+extension ShareLinkInfo: Identifiable {
+    var created: Date { Date(timeIntervalSince1970: Double(createdMs) / 1000) }
+    var expires: Date { Date(timeIntervalSince1970: Double(expiresMs) / 1000) }
+    /// "3 files · 12 MB"
+    var contents: String { "\(files.formatted()) file\(files == 1 ? "" : "s") · \(sizeText(bytes))" }
+}
 
 extension PoolNode: Identifiable {
     var title: String {

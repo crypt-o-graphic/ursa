@@ -28,6 +28,7 @@ struct GeneralSettings: View {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([LocalStore.root]) }
                 }
             }
+            ShareGatewaySection()
             Section("About") {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
                 Text("Private, encrypted photo and file storage on your own and your friends' nodes. Free software under the GNU GPL v3 or later.")
@@ -36,7 +37,7 @@ struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 300)
+        .frame(height: 470)
     }
 }
 
@@ -150,5 +151,83 @@ struct NetworkSheet: View {
             NetworkForm { dismiss() }
         }
         .frame(width: 520, height: 500)
+    }
+}
+
+/// The gateway share links are made with: the web server that opens them in a browser.
+struct ShareGatewaySection: View {
+    @Environment(AppModel.self) private var model
+    /// nil: not read yet, or there is no account to ask.
+    @State private var current: String??
+    @State private var url = ""
+    @State private var saving = false
+    @State private var problem: String?
+
+    var body: some View {
+        Section {
+            LabeledContent("Share gateway") { currentText }
+            HStack {
+                TextField("Gateway URL", text: $url, prompt: Text("https://share.example.com"))
+                    .labelsHidden()
+                    .font(.system(.body, design: .monospaced))
+                    .onSubmit(save)
+                Button("Save", action: save)
+                    .disabled(saving || url.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            HStack {
+                if let problem {
+                    Text(problem).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if saving { ProgressView().controlSize(.small) }
+                Button("Use Default") { set(nil) }.disabled(saving)
+            }
+        } header: {
+            Text("Sharing")
+        } footer: {
+            Hint("Share links open in a browser through this gateway. Ursa checks that it answers before saving it. It applies to new links, on every device of the account.")
+        }
+        .disabled(!model.hasAccount)
+        .task(id: model.hasAccount) { await load() }
+    }
+
+    @ViewBuilder
+    private var currentText: some View {
+        switch current {
+        case .none: Text("—").foregroundStyle(.secondary)
+        case .some(.none): Text("Not set up").foregroundStyle(.secondary)
+        case .some(.some(let u)): Text(u).font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(1)
+        }
+    }
+
+    private func load() async {
+        guard model.hasAccount else { current = nil; return }
+        do {
+            current = .some(try await model.shareGateway())
+        } catch {
+            current = nil
+            problem = describe(error)
+        }
+    }
+
+    private func save() {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty else { return }
+        set(u)
+    }
+
+    private func set(_ u: String?) {
+        saving = true
+        problem = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await model.setShareGateway(u)
+                if u != nil { url = "" }
+                await load()
+            } catch {
+                problem = describe(error)
+            }
+        }
     }
 }

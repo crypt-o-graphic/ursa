@@ -13,6 +13,7 @@ struct PhotosView: View {
     @State private var viewing: LibraryFile?
     @State private var confirmDelete: [LibraryFile] = []
     @State private var dropTargeted = false
+    @State private var sharing: ShareTarget?
     @FocusState private var gridFocused: Bool
 
     private let spacing: CGFloat = 4
@@ -38,6 +39,7 @@ struct PhotosView: View {
         } message: {
             Text("They'll be removed from your library on every device.")
         }
+        .sheet(item: $sharing) { target in ShareSheet(target: target) }
         .onChange(of: model.libraryVersion) {
             let ids = Set(media.map(\.fileId))
             selection.formIntersection(ids)
@@ -137,6 +139,7 @@ struct PhotosView: View {
                 let targets = selection.contains(item.fileId) ? selectedItems : [item]
                 Button("Open") { viewing = item }
                 Button(targets.count > 1 ? "Download \(targets.count) Items…" : "Download…") { download(targets) }
+                Button("Share Link…") { share(targets) }
                 Divider()
                 Button(targets.count > 1 ? "Delete \(targets.count) Items…" : "Delete…", role: .destructive) { confirmDelete = targets }
             }
@@ -176,6 +179,9 @@ struct PhotosView: View {
             Button("Download…", systemImage: "square.and.arrow.down") { download(selectedItems) }
                 .disabled(selection.isEmpty || !model.connected)
                 .help("Download the selected items")
+            Button("Share Link…", systemImage: "link") { share(selectedItems) }
+                .disabled(selection.isEmpty || !model.connected)
+                .help("Make a link that opens the selected items in a browser")
             Button("Delete…", systemImage: "trash") { confirmDelete = selectedItems }
                 .disabled(selection.isEmpty || !model.connected)
                 .help("Delete the selected items")
@@ -229,6 +235,11 @@ struct PhotosView: View {
         if let v = viewing { selection = [v.fileId] }
         viewing = nil
         gridFocused = true
+    }
+
+    private func share(_ items: [LibraryFile]) {
+        guard !items.isEmpty else { return }
+        sharing = ShareTarget(files: items.map(\.fileId), folders: [], names: items.map(\.name))
     }
 
     private func upload() {

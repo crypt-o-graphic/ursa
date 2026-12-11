@@ -29,6 +29,7 @@ struct FilesView: View {
     @State private var nameText = ""
     @State private var moving: [FileRow] = []
     @State private var confirmDelete: [FileRow] = []
+    @State private var sharing: ShareTarget?
 
     struct Naming {
         enum Kind { case newFolder, rename(FileRow) }
@@ -37,7 +38,27 @@ struct FilesView: View {
         var action: String
     }
 
+    // Split in two so Xcode 16 can type-check each chain of modifiers in time.
     var body: some View {
+        page
+        .alert(naming?.title ?? "", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+            TextField("Name", text: $nameText)
+            Button(naming?.action ?? "OK", action: commitName)
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert(deleteTitle, isPresented: Binding(get: { !confirmDelete.isEmpty }, set: { if !$0 { confirmDelete = [] } })) {
+            Button("Delete", role: .destructive) { delete(confirmDelete) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(deleteMessage)
+        }
+        .sheet(isPresented: Binding(get: { !moving.isEmpty }, set: { if !$0 { moving = [] } })) {
+            MoveSheet(rows: moving, current: current) { to in move(moving, to: to) }
+        }
+        .sheet(item: $sharing) { target in ShareSheet(target: target) }
+    }
+
+    private var page: some View {
         VStack(spacing: 0) {
             breadcrumb
             Divider()
@@ -59,20 +80,6 @@ struct FilesView: View {
             if current != nil && model.folder(current) == nil { current = nil }
             let ids = Set(rows.map(\.id))
             selection.formIntersection(ids)
-        }
-        .alert(naming?.title ?? "", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
-            TextField("Name", text: $nameText)
-            Button(naming?.action ?? "OK", action: commitName)
-            Button("Cancel", role: .cancel) {}
-        }
-        .alert(deleteTitle, isPresented: Binding(get: { !confirmDelete.isEmpty }, set: { if !$0 { confirmDelete = [] } })) {
-            Button("Delete", role: .destructive) { delete(confirmDelete) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(deleteMessage)
-        }
-        .sheet(isPresented: Binding(get: { !moving.isEmpty }, set: { if !$0 { moving = [] } })) {
-            MoveSheet(rows: moving, current: current) { to in move(moving, to: to) }
         }
     }
 
@@ -150,6 +157,8 @@ struct FilesView: View {
                 Button("Rename…") { rename(targets[0]) }.disabled(targets.count != 1)
                 Button("Move To…") { moving = targets }
                 Divider()
+                Button("Share Link…") { share(targets) }
+                Divider()
                 Button(targets.count > 1 ? "Delete \(targets.count) Items…" : "Delete…", role: .destructive) { confirmDelete = targets }
             } else {
                 Button("New Folder", action: newFolder)
@@ -198,6 +207,9 @@ struct FilesView: View {
                 .help("Upload files or folders here (⌘U)")
             Button("Download…", systemImage: "square.and.arrow.down") { download(selectedRows) }
                 .disabled(selection.isEmpty || !model.connected)
+            Button("Share Link…", systemImage: "link") { share(selectedRows) }
+                .disabled(selection.isEmpty || !model.connected)
+                .help("Make a link that opens the selected items in a browser")
             Button("Delete…", systemImage: "trash") { confirmDelete = selectedRows }
                 .disabled(selection.isEmpty || !model.connected)
             Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
@@ -293,6 +305,12 @@ struct FilesView: View {
     private func delete(_ rows: [FileRow]) {
         let edits: [Edit] = rows.map { r in r.folder.map { .deleteFolder(id: $0.id) } ?? .deleteFile(fileId: r.file!.fileId) }
         Task { await model.attempt { try await model.edit(edits) } }
+    }
+
+    private func share(_ rows: [FileRow]) {
+        guard !rows.isEmpty else { return }
+        sharing = ShareTarget(files: rows.compactMap { $0.file?.fileId }, folders: rows.compactMap { $0.folder?.id },
+                              names: rows.map(\.name))
     }
 
     private func upload() {

@@ -1,12 +1,13 @@
 import SwiftUI
 
 enum Screen: String, Hashable, CaseIterable {
-    case photos, files, pool, usage, account
+    case photos, files, links, pool, usage, account
 
     var title: String {
         switch self {
         case .photos: "Photos"
         case .files: "Files"
+        case .links: "Shared Links"
         case .pool: "Pool"
         case .usage: "Usage"
         case .account: "Account"
@@ -17,6 +18,7 @@ enum Screen: String, Hashable, CaseIterable {
         switch self {
         case .photos: "photo.on.rectangle"
         case .files: "folder"
+        case .links: "link"
         case .pool: "circle.hexagongrid"
         case .usage: "chart.bar"
         case .account: "person.crop.circle"
@@ -106,7 +108,7 @@ struct MainView: View {
         NavigationSplitView {
             List(selection: Binding($screen)) {
                 Section("Library") {
-                    ForEach([Screen.photos, .files], id: \.self) { s in
+                    ForEach([Screen.photos, .files, .links], id: \.self) { s in
                         Label(s.title, systemImage: s.symbol).tag(s)
                     }
                 }
@@ -125,13 +127,7 @@ struct MainView: View {
             VStack(spacing: 0) {
                 RelayTokenWarning(banner: true)
                 ErrorBanner()
-                switch screen {
-                case .photos: PhotosView()
-                case .files: FilesView()
-                case .pool: PoolView()
-                case .usage: UsageView()
-                case .account: AccountView()
-                }
+                detail
             }
             .navigationTitle(screen.title)
         }
@@ -140,6 +136,21 @@ struct MainView: View {
             if let s = note.object as? Screen { screen = s }
         }
         #endif
+    }
+}
+
+extension MainView {
+    /// The screen chosen in the sidebar; apart from `body` so Xcode 16 type-checks it in time.
+    @ViewBuilder
+    var detail: some View {
+        switch screen {
+        case .photos: PhotosView()
+        case .files: FilesView()
+        case .links: SharedLinksView()
+        case .pool: PoolView()
+        case .usage: UsageView()
+        case .account: AccountView()
+        }
     }
 }
 
