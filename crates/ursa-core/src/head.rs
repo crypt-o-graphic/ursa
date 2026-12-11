@@ -62,6 +62,41 @@ pub struct AccountState {
     /// picked from the pool's size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection: Option<crate::coding::Code>,
+    /// Share links the account has made and not stopped, so every device can list, copy and
+    /// stop them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<ShareRecord>,
+    /// The share gateway new links are made with, e.g. `https://share.example`. `None`: the
+    /// app's built-in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_gateway: Option<String>,
+    /// Fields from a newer version, kept so saving the head here does not drop them.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A share link as the account remembers it. The head is sealed, so keeping the link's secret
+/// here gives nobody anything the account could not already read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    /// The link's secret, as its fragment ([`crate::share::ShareSecret::to_fragment`]).
+    pub secret: String,
+    /// The gateway it was registered with, e.g. `https://share.example`.
+    pub gateway: String,
+    pub name: String,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    /// Opens it allowed when made; `None`: any number until it expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<u32>,
+    /// Whether opening it needs a passphrase (which is not kept).
+    #[serde(default)]
+    pub passphrase: bool,
+    pub files: u32,
+    pub bytes: u64,
+    /// The device that made it, by name.
+    #[serde(default)]
+    pub made_on: String,
 }
 
 impl AccountState {
@@ -297,6 +332,15 @@ pub type Cert = DeviceCert;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_keeps_fields_from_newer_versions() {
+        let json = r#"{"name":"June","shares_v2":[{"x":1}],"home_nodes":[]}"#;
+        let state: AccountState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.extra.get("shares_v2"), Some(&serde_json::json!([{"x": 1}])));
+        let back = serde_json::to_value(&state).unwrap();
+        assert_eq!(back["shares_v2"], serde_json::json!([{"x": 1}]));
+    }
 
     #[test]
     fn heads_verify_open_and_reject_tampering() {

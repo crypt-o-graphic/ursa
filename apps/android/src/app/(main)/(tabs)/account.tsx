@@ -1,11 +1,12 @@
 import Constants from 'expo-constants';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Alert, View } from 'react-native';
 
 import { useLibrary } from '@/core/library';
 import { setPrefs, signOut, useSession } from '@/core/session';
+import { shareGateway } from '@/core/shares';
 import { setTelemetryConsent, telemetryAvailable, telemetryConsent, telemetryId } from '@/core/telemetry';
 import { shortId } from '@/format';
 import { useTheme } from '@/theme';
@@ -23,6 +24,13 @@ export default function Account() {
     telemetryId().then(setTelemetry);
     telemetryConsent().then(setDiagnostics);
   }, []);
+  /** undefined: not known (yet); null: none set up. */
+  const [gateway, setGateway] = useState<string | null | undefined>(undefined);
+  useFocusEffect(
+    useCallback(() => {
+      shareGateway().then(setGateway, () => setGateway(undefined));
+    }, []),
+  );
   if (!status) return null;
   const name = status.name || 'Your account';
   const friends = status.friends.length;
@@ -63,6 +71,18 @@ export default function Account() {
           <ListRow icon="dns" title="Nodes" subtitle={`${status.homeNodes.length} of your own · repair`} onPress={() => router.push('/nodes')} />
           <Divider inset={56} />
           <ListRow icon="group" title="Friends" subtitle={friends === 0 ? 'Share space with friends' : `${friends} ${friends === 1 ? 'friend' : 'friends'}`} onPress={() => router.push('/friends')} />
+        </Group>
+
+        <SectionHeader>Sharing</SectionHeader>
+        <Group>
+          <ListRow icon="link" title="Shared links" subtitle="Files anyone with the link can open" onPress={() => router.push('/shares')} />
+          <Divider inset={56} />
+          <ListRow
+            icon="public"
+            title="Share gateway"
+            subtitle={gateway === undefined ? null : (gateway ?? 'Not set up')}
+            onPress={() => router.push('/share-gateway')}
+          />
         </Group>
 
         <SectionHeader>Security</SectionHeader>

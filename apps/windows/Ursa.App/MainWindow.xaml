@@ -51,6 +51,11 @@
                         <FontIcon Glyph="&#xE8B7;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem Content="Shared links" Tag="shares">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE72D;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem Content="Pool" Tag="pool">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE968;" />

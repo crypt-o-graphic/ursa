@@ -18,6 +18,7 @@ Ursa is early software. Formats and protocols can still change between releases.
 | [`crates/ursa-proto`](crates/ursa-proto) | The client↔node protocol over [iroh](https://iroh.computer) |
 | [`crates/ursa-client`](crates/ursa-client) | A device: account session, the pool, coded storage, recovery, linking |
 | [`crates/ursa-node`](crates/ursa-node) | The storage node (disk or any S3-compatible store) |
+| [`crates/ursa-gateway`](crates/ursa-gateway) | The share gateway: serves share links to browsers with no account |
 | [`crates/ursa-host`](crates/ursa-host) | The process the Windows app drives over stdio |
 | [`crates/ursa-ffi`](crates/ursa-ffi) | `ursa-client` for the Android and macOS apps, through UniFFI |
 | [`crates/ursa-cli`](crates/ursa-cli) | `ursa`, a device on the command line |
@@ -26,6 +27,7 @@ Ursa is early software. Formats and protocols can still change between releases.
 | [`apps/android`](apps/android) | The Android app (Expo + the Rust core) |
 | [`apps/macos`](apps/macos) | The macOS app (SwiftUI + the Rust core) |
 | [`charts/ursa-node`](charts/ursa-node) | Helm chart for a node |
+| [`charts/ursa-gateway`](charts/ursa-gateway) | Helm chart for the share gateway |
 | [`docs/design.md`](docs/design.md) | Design, threat model and roadmap |
 | [`docs/research`](docs/research) | The measurements behind the design (codecs, transfer, post-quantum crypto) |
 
@@ -33,7 +35,7 @@ Ursa is early software. Formats and protocols can still change between releases.
 
 Every release is cut automatically from `main` and published on the
 [Releases page](https://github.com/unrealJune/ursa/releases). Each product has its own version
-and tag: `windows-vX.Y.Z`, `android-vX.Y.Z`, `macos-vX.Y.Z` and `node-vX.Y.Z`.
+and tag: `windows-vX.Y.Z`, `android-vX.Y.Z`, `macos-vX.Y.Z`, `node-vX.Y.Z` and `gateway-vX.Y.Z`.
 
 ### Windows
 
@@ -84,6 +86,35 @@ docker run -d --name ursa-node -p 7842:7842/udp \
 ```
 
 Keep `URSA_SECRET_KEY`: it is the node's identity.
+
+### The share gateway
+
+Share links open in a browser through a gateway (`docs/design.md`, "Links for people without
+Ursa"). It holds no key that opens anything. Image: `ghcr.io/unrealjune/ursa-gateway`, tagged
+like the node's. It needs a stable identity and the https origin browsers reach it at:
+
+```sh
+kubectl create secret generic ursa-gateway \
+  --from-literal=URSA_SECRET_KEY="$(openssl rand -hex 32)"
+
+helm install ursa-gateway oci://ghcr.io/unrealjune/charts/ursa-gateway \
+  --set existingSecret=ursa-gateway \
+  --set publicUrl=https://share.example.com \
+  --set ingress.enabled=true --set ingress.host=share.example.com --set ingress.tlsSecretName=share-tls
+```
+
+Keep `URSA_SECRET_KEY`: every link's grants name it. `GET /api/gateway` reports its endpoint id.
+
+Point an account at it once (every device follows), then make and stop links:
+
+```sh
+ursa gateway https://share.example.com
+ursa share Photos/2024 notes.txt --days 7 --uses 3   # prints the link
+ursa shares                                          # id, state, expiry, name, link
+ursa unshare <id>
+```
+
+Builds made with `URSA_DEFAULT_GATEWAY` set use that gateway until an account picks another.
 
 ## Build from source
 

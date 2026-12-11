@@ -25,6 +25,9 @@ export default function MainLayout() {
       <Stack.Screen name="pool" options={{ title: 'Pool' }} />
       <Stack.Screen name="usage" options={{ title: 'Usage' }} />
       <Stack.Screen name="recovery" options={{ title: 'Recovery' }} />
+      <Stack.Screen name="share" options={{ title: 'Share link' }} />
+      <Stack.Screen name="shares" options={{ title: 'Shared links' }} />
+      <Stack.Screen name="share-gateway" options={{ title: 'Share gateway' }} />
     </Stack>
   );
 }

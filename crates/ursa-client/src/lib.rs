@@ -12,6 +12,7 @@ pub mod gc;
 pub mod library;
 pub mod locator;
 mod objects;
+pub mod shares;
 mod stats;
 pub mod storage;
 
@@ -35,6 +36,7 @@ use ursa_proto::{ClaimLink, HeadPut, NodeClient, NodeInfo, Role, parse_addr, tic
 
 pub use folders::{Edit, FolderItem, LibraryTree};
 pub use library::{Item, UploadMeta};
+pub use shares::{ShareLink, ShareOptions, StopReport};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// After a node fails to answer, calls to it fail at once for this long instead of each paying

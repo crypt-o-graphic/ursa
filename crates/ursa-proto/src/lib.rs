@@ -14,6 +14,16 @@
 //!
 //! Objects live in a per-account namespace, named by their BLAKE3 hash and checked on every
 //! `put`. Each account also has one **head**, stored with compare-and-set on its sequence number.
+//!
+//! **Share links.** A connection that never authenticates (the share gateway) may present
+//! `share_grant`s and then `get_shared` the objects they name, and nothing else. A grant is
+//! signed by the account, names this node and the connection's own endpoint id, expires, and
+//! caps the bytes served under its share. `revoke_share` (an authenticated account) stops one
+//! of the account's shares here whatever grants exist.
+//!
+//! **Is a share still live?** An owner tells its home nodes with `share_live`. A node serving a
+//! share asks one of the home nodes its grant names with `share_status` (no `auth`), and keeps
+//! the answer for a minute: revocation reaches every node through the home nodes.
 
 use std::str::FromStr;
 
@@ -24,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use ursa_core::ObjectId;
 use ursa_core::account::{AccountId, DeviceCert};
 use ursa_core::head::Head;
+use ursa_core::share::{ShareGrant, ShareId};
 
 pub mod link;
 pub mod relays;
@@ -82,6 +93,31 @@ pub enum Request {
         head: Box<Head>,
         expected_seq: Option<u64>,
     },
+    /// Presents a share grant for the rest of this connection. Needs no `auth`.
+    ShareGrant {
+        grant: Box<ShareGrant>,
+    },
+    /// An object named by a grant presented on this connection. Needs no `auth`.
+    GetShared {
+        share: ShareId,
+        id: ObjectId,
+    },
+    /// Stops one of the authenticated account's shares on this node.
+    RevokeShare {
+        share: ShareId,
+    },
+    /// An owner's share is live until `until_ms`: this node, one of the account's home nodes,
+    /// answers `share_status` for it.
+    ShareLive {
+        share: ShareId,
+        until_ms: i64,
+    },
+    /// Whether one of an account's shares is live, asked of its home node by a node serving it.
+    /// Needs no `auth`. Answered in [`Response::live`].
+    ShareStatus {
+        account: AccountId,
+        share: ShareId,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,6 +146,9 @@ pub struct Response {
     pub deleted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freed: Option<u64>,
+    /// For `share_status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 /// An object as a node lists it.
@@ -272,6 +311,13 @@ pub fn call_timeout(body_len: usize) -> std::time::Duration {
 }
 
 impl NodeClient {
+    /// Connects without authenticating: the share gateway's connection, which may present share
+    /// grants and fetch what they name, and nothing else.
+    pub async fn connect_anonymous(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Self> {
+        let conn = endpoint.connect(addr, ALPN).await.context("connect to node")?;
+        Ok(Self { conn })
+    }
+
     /// Connects and authenticates with the device's certificate.
     pub async fn connect(endpoint: &Endpoint, addr: EndpointAddr, cert: &DeviceCert) -> Result<Self> {
         let conn = endpoint.connect(addr, ALPN).await.context("connect to node")?;
@@ -346,6 +392,38 @@ impl NodeClient {
             bail!("node returned the wrong bytes for {id}");
         }
         Ok(body)
+    }
+
+    /// Presents a share grant for the rest of this connection.
+    pub async fn share_grant(&self, grant: &ShareGrant) -> Result<()> {
+        self.call(&Request::ShareGrant { grant: Box::new(grant.clone()) }, None).await.map(|_| ())
+    }
+
+    /// Fetches an object under a share grant presented on this connection, and checks it.
+    pub async fn get_shared(&self, share: ShareId, id: ObjectId) -> Result<Vec<u8>> {
+        let (r, mut recv) = self.call(&Request::GetShared { share, id }, None).await?;
+        let len = r.len.ok_or_else(|| anyhow!("node sent no length"))?;
+        let body = read_body(&mut recv, len).await?;
+        if !id.matches(&body) {
+            bail!("node returned the wrong bytes for {id}");
+        }
+        Ok(body)
+    }
+
+    /// Stops one of this account's shares on the node.
+    pub async fn revoke_share(&self, share: ShareId) -> Result<()> {
+        self.call(&Request::RevokeShare { share }, None).await.map(|_| ())
+    }
+
+    /// Tells this home node one of the account's shares is live until `until_ms`.
+    pub async fn share_live(&self, share: ShareId, until_ms: i64) -> Result<()> {
+        self.call(&Request::ShareLive { share, until_ms }, None).await.map(|_| ())
+    }
+
+    /// Asks a home node whether one of its account's shares is live.
+    pub async fn share_status(&self, account: AccountId, share: ShareId) -> Result<bool> {
+        let (r, _) = self.call(&Request::ShareStatus { account, share }, None).await?;
+        r.live.ok_or_else(|| anyhow!("node sent no share status"))
     }
 
     pub async fn has(&self, ids: Vec<ObjectId>) -> Result<Vec<bool>> {

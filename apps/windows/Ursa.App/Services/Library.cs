@@ -19,6 +19,10 @@ public sealed class Library(HostClient host) : INotifyPropertyChanged
 
     public ObservableCollection<GalleryItem> Items { get; } = [];
 
+    /// <summary>Share links: make, list and stop them, and the gateway they go through.</summary>
+    public Shares Shares => shares ??= new Shares(host);
+    private Shares? shares;
+
     /// <summary>Every folder of the library, by path. Replaced whole on each refresh.</summary>
     public IReadOnlyList<FolderEntry> Folders { get; private set; } = [];
 

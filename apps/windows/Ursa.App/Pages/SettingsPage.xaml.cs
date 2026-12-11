@@ -46,6 +46,7 @@ public sealed partial class SettingsPage : Page
 
     protected override async void OnNavigatedTo(NavigationEventArgs e)
     {
+        _ = LoadGatewayAsync();
         try { await Library.RefreshStatusAsync(); } catch (Exception ex) { Library.Error = ex.Message; }
     }
 
@@ -293,6 +294,53 @@ public sealed partial class SettingsPage : Page
         RelayToken.Password = "";
         RelayToken.PlaceholderText = settings.RelayTokenProtected is null ? "None" : "Saved (leave empty to keep it)";
         await Library.RestartAsync();
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Share gateway
+
+    private async Task LoadGatewayAsync()
+    {
+        try
+        {
+            string? url = await Library.Shares.GatewayAsync();
+            GatewayCurrent.Text = url ?? "Not set up";
+        }
+        catch (Exception ex) { GatewayCurrent.Text = $"Couldn't read it: {ex.Message}"; }
+    }
+
+    private async void OnSaveGateway(object sender, RoutedEventArgs e)
+    {
+        string url = GatewayUrl.Text.Trim();
+        // https, or http on this PC for a gateway being tried out locally.
+        bool ok = Uri.TryCreate(url, UriKind.Absolute, out var u)
+            && (u.Scheme == "https" || (u.Scheme == "http" && u.IsLoopback));
+        if (!ok)
+        {
+            Library.Error = $"{(url.Length == 0 ? "The gateway" : url)} isn't an https URL.";
+            return;
+        }
+        await SetGatewayAsync(url);
+    }
+
+    private async void OnDefaultGateway(object sender, RoutedEventArgs e) => await SetGatewayAsync(null);
+
+    /// <summary>The host checks the URL answers as a gateway before it keeps it.</summary>
+    private async Task SetGatewayAsync(string? url)
+    {
+        GatewaySave.IsEnabled = GatewayDefault.IsEnabled = false;
+        try
+        {
+            await Library.Shares.SetGatewayAsync(url);
+            GatewayUrl.Text = "";
+            Library.Error = null;
+        }
+        catch (Exception ex) { Library.Error = $"Couldn't set the share gateway: {ex.Message}"; }
+        finally
+        {
+            GatewaySave.IsEnabled = GatewayDefault.IsEnabled = true;
+        }
+        await LoadGatewayAsync();
     }
 
     private void OnOpenData(object sender, RoutedEventArgs e)

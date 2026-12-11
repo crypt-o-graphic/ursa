@@ -82,6 +82,47 @@ export type RecodeReport = { files: number; recodedFiles: number; objectsRecoded
 
 export type GcReport = { nodesSwept: number; nodesSkipped: number; deleted: number; bytesFreed: number; keptYoung: number };
 
+/** A share link: files opened in a browser by someone with no account. */
+export type ShareLinkInfo = {
+  /** What `stopShare` takes. */
+  id: string;
+  /** The link to send. Its secret is after the `#`. */
+  url: string;
+  name: string;
+  createdMs: number;
+  expiresMs: number;
+  /** Opens allowed when made; null: any number until it expires. */
+  uses: number | null;
+  passphrase: boolean;
+  files: number;
+  bytes: number;
+  /** The device that made it. */
+  madeOn: string;
+  expired: boolean;
+};
+
+/** What to share, and how. Folders bring everything in them, under their own names. */
+export type ShareRequest = {
+  fileIds: string[];
+  folderIds: string[];
+  /** Empty: named from what it holds. */
+  name: string;
+  /** At most 30 days. */
+  expiresInMs: number;
+  uses?: number | null;
+  passphrase?: string | null;
+};
+
+/** Who heard that a link was stopped. It is gone from the account either way. */
+export type StopShareReport = {
+  /** The gateway stopped serving it (at once). */
+  gateway: boolean;
+  /** Home nodes told: every node holding its pieces refuses within a minute. */
+  homeNodes: number;
+  /** Other nodes told directly. */
+  nodes: number;
+};
+
 export type UploadMeta = {
   name?: string;
   mime?: string;
@@ -157,6 +198,16 @@ declare class UrsaCoreModule extends NativeModule<Events> {
   setGive(bytes: number): Promise<void>;
   /** Deletes pieces nothing uses that are older than `graceHours` (null: 72). */
   collectGarbage(graceHours: number | null): Promise<GcReport>;
+  /** The account's share links, newest first. */
+  shares(): Promise<ShareLinkInfo[]>;
+  /** Makes a share link and registers it with the account's gateway. */
+  share(request: ShareRequest): Promise<ShareLinkInfo>;
+  /** Stops a share link everywhere it can, and forgets it. */
+  stopShare(id: string): Promise<StopShareReport>;
+  /** The gateway new links are made with; null: none is set up. */
+  shareGateway(): Promise<string | null>;
+  /** Sets the gateway for new links, after checking it answers; null: the built-in one. */
+  setShareGateway(url: string | null): Promise<void>;
   signOut(): Promise<void>;
 }
 

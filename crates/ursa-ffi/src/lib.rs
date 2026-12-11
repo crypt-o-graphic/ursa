@@ -225,6 +225,70 @@ pub struct GcReport {
     pub kept_young: u64,
 }
 
+/// A share link: files opened in a browser by someone with no account.
+#[derive(uniffi::Record)]
+pub struct ShareLinkInfo {
+    /// What `stop_share` takes.
+    pub id: String,
+    /// The link to send. Its secret is after the `#`.
+    pub url: String,
+    pub name: String,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    /// Opens allowed when made; None: any number until it expires.
+    pub uses: Option<u32>,
+    pub passphrase: bool,
+    pub files: u32,
+    pub bytes: u64,
+    /// The device that made it.
+    pub made_on: String,
+    pub expired: bool,
+}
+
+impl From<ursa_client::ShareLink> for ShareLinkInfo {
+    fn from(l: ursa_client::ShareLink) -> Self {
+        Self {
+            id: l.id,
+            url: l.url,
+            name: l.name,
+            created_ms: l.created_ms,
+            expires_ms: l.expires_ms,
+            uses: l.uses,
+            passphrase: l.passphrase,
+            files: l.files,
+            bytes: l.bytes,
+            made_on: l.made_on,
+            expired: l.expired,
+        }
+    }
+}
+
+/// What to share, and how. Folders bring everything in them, under their own names.
+#[derive(uniffi::Record)]
+pub struct ShareRequest {
+    pub file_ids: Vec<String>,
+    pub folder_ids: Vec<String>,
+    /// Empty: named from what it holds.
+    pub name: String,
+    /// At most 30 days.
+    pub expires_in_ms: i64,
+    #[uniffi(default = None)]
+    pub uses: Option<u32>,
+    #[uniffi(default = None)]
+    pub passphrase: Option<String>,
+}
+
+/// Who heard that a link was stopped. It is gone from the account either way.
+#[derive(uniffi::Record)]
+pub struct StopShareReport {
+    /// The gateway stopped serving it (at once).
+    pub gateway: bool,
+    /// Home nodes told: every node holding its pieces refuses within a minute.
+    pub home_nodes: u32,
+    /// Other nodes told directly.
+    pub nodes: u32,
+}
+
 /// Progress of a long call. Called at most every 100 ms, and always for the last step.
 #[uniffi::export(with_foreign)]
 pub trait ProgressListener: Send + Sync {
@@ -791,6 +855,51 @@ impl UrsaCore {
             Ok(path.to_string_lossy().into_owned())
         })
         .await
+    }
+
+    /// The account's share links, newest first.
+    pub async fn shares(&self) -> Res<Vec<ShareLinkInfo>> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(inner.session().await?.shares().await.into_iter().map(Into::into).collect()) }).await
+    }
+
+    /// Makes a share link and registers it with the account's gateway.
+    pub async fn share(&self, request: ShareRequest) -> Res<ShareLinkInfo> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            let opts = ursa_client::ShareOptions {
+                files: request.file_ids,
+                folders: request.folder_ids,
+                name: request.name,
+                expires_in_ms: request.expires_in_ms,
+                uses: request.uses,
+                passphrase: request.passphrase,
+            };
+            Ok(inner.session().await?.share(opts).await?.into())
+        })
+        .await
+    }
+
+    /// Stops a share link everywhere it can, and forgets it.
+    pub async fn stop_share(&self, id: String) -> Res<StopShareReport> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            let r = inner.session().await?.stop_share(&id).await?;
+            Ok(StopShareReport { gateway: r.gateway, home_nodes: r.home_nodes as u32, nodes: r.nodes as u32 })
+        })
+        .await
+    }
+
+    /// The gateway new links are made with; None: none is set up (this build has no default).
+    pub async fn share_gateway(&self) -> Res<Option<String>> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(inner.session().await?.gateway().await) }).await
+    }
+
+    /// Sets the account's gateway for new links, after checking it answers; None: the built-in one.
+    pub async fn set_share_gateway(&self, url: Option<String>) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.set_gateway(url.as_deref()).await }).await
     }
 
     pub async fn delete(&self, file_id: String) -> Res<()> {

@@ -60,3 +60,19 @@ export function fileIcon(mime: string, name: string): string {
   if (/\.(pptx?|odp|key)$/i.test(name)) return 'slideshow';
   return 'insert-drive-file';
 }
+
+/** "1 file", "3 files". */
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** How long until `ms`, roughly: "in 3 days", "in 5 hours", "in 12 minutes", "in less than a minute". */
+export function timeUntil(ms: number, now = Date.now()): string {
+  const left = ms - now;
+  const minutes = Math.floor(left / 60_000);
+  if (minutes < 1) return 'in less than a minute';
+  if (minutes < 60) return `in ${plural(minutes, 'minute')}`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `in ${plural(hours, 'hour')}`;
+  return `in ${plural(Math.round(hours / 24), 'day')}`;
+}

@@ -1,0 +1,68 @@
+image:
+  repository: ghcr.io/unrealjune/ursa-gateway
+  # Empty: the chart's appVersion, which CI sets to the release (or sha-<commit>).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The published image is public; set this only for a private mirror.
+imagePullSecrets: []
+
+# The origin browsers open links at, e.g. https://share.example.com (required). DPoP proofs are
+# checked against it, so it must be exactly what the browser sees.
+publicUrl: ""
+
+# An existing Secret with the gateway's keys. The chart never creates one, so the identity stays
+# out of Helm history. Keys read:
+#   URSA_SECRET_KEY    64 hex characters: the gateway's iroh identity (required). Every grant
+#                      names it: a new key orphans every link registered with the old one.
+#   URSA_RELAY_TOKEN   auth token for the relays below (optional: released images carry one for
+#                      Ursa's own relays and use it when relayUrls lists only those)
+existingSecret: ""
+
+# Relays. Empty: Ursa's own.
+relayUrls: []
+
+# The iroh UDP port. 0 picks one; the gateway only dials out, so it need not be published.
+port: 0
+
+# The links it serves (registrations and opens left) live here. Sessions are in memory.
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+# TLS goes in front: an Ingress (below) or your own Gateway API route to the Service.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # The host of publicUrl.
+  host: ""
+  # A Secret with the certificate, e.g. from cert-manager.
+  tlsSecretName: ""
+
+logLevel: info,iroh=warn,noq=warn
+
+# Developer telemetry: the gateway's logs as OTLP/HTTP to this collector. Empty sends nothing.
+otel:
+  endpoint: ""
+
+extraEnv: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,13 @@
+apiVersion: v2
+name: ursa-gateway
+description: The Ursa share gateway. Serves share links to browsers with no Ursa account, fetching sealed chunks from nodes over iroh; it holds no key that opens anything.
+type: application
+# CI sets both on publish: the release version, or 0.0.0-<sha> for a build between releases.
+version: 0.0.0
+appVersion: "0.0.0"
+home: https://github.com/unrealJune/ursa
+sources:
+  - https://github.com/unrealJune/ursa
+keywords: [ursa, sharing, gateway, iroh, encryption]
+annotations:
+  artifacthub.io/license: GPL-3.0-or-later
