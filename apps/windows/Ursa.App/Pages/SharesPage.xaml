@@ -115,7 +115,7 @@
                        Text="Select files or folders in Library or Files and choose Share link. Anyone with the link can open them in a browser, without Ursa." />
         </StackPanel>
 
-        <ProgressRing x:Name="Loading" Grid.Row="2" IsActive="False"
+        <ProgressRing x:Name="LoadingRing" Grid.Row="2" IsActive="False"
                       HorizontalAlignment="Center" VerticalAlignment="Center" />
     </Grid>
 </Page>
