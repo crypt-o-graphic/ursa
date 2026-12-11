@@ -31,6 +31,15 @@ pub struct RevokedShare {
     pub until_ms: i64,
 }
 
+/// A share link an owner made live, answered for here (this is one of its home nodes) until
+/// `until_ms` unless revoked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveShare {
+    pub account: AccountId,
+    pub share: ShareId,
+    pub until_ms: i64,
+}
+
 #[derive(Clone)]
 pub enum Store {
     Disk { root: PathBuf },
@@ -60,6 +69,7 @@ const OWNERS_KEY: &str = "node/owners.json";
 const GRANTS_KEY: &str = "node/grants.json";
 const UPTIME_KEY: &str = "node/uptime.json";
 const REVOKED_SHARES_KEY: &str = "node/revoked-shares.json";
+const LIVE_SHARES_KEY: &str = "node/live-shares.json";
 
 impl Store {
     pub fn disk(root: PathBuf) -> Self {
@@ -308,6 +318,18 @@ impl Store {
 
     pub async fn set_revoked_shares(&self, revoked: &[RevokedShare]) -> Result<()> {
         self.put_raw(REVOKED_SHARES_KEY, serde_json::to_vec_pretty(revoked)?).await
+    }
+
+    /// Share links this node answers for as their home node.
+    pub async fn live_shares(&self) -> Result<Vec<LiveShare>> {
+        match self.get_raw(LIVE_SHARES_KEY).await? {
+            Some(b) => Ok(serde_json::from_slice(&b).context("read live shares")?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn set_live_shares(&self, live: &[LiveShare]) -> Result<()> {
+        self.put_raw(LIVE_SHARES_KEY, serde_json::to_vec_pretty(live)?).await
     }
 
     pub async fn uptime(&self) -> Result<crate::uptime::Uptime> {

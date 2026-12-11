@@ -423,9 +423,12 @@ the account key or any chunk not listed. Thumbnails are listed the same way. Sha
 node holding the share's shards:
 
 ```
-{v, share_id, account, node, audience: <gateway endpoint id>,
+{v, share_id, account, node, audience: <gateway endpoint id>, home: [the account's home nodes],
  not_before_ms, expires_ms, ids: [shard ids on this node], max_bytes}
 ```
+
+Before the grants, the device tells each of its home nodes the share is live:
+`share_live {share_id, until_ms}`, an authenticated request only an owner may make.
 
 A node sees only its own shard ids, not the share's other nodes. The grants go to the gateway
 and **never to the browser**.
@@ -444,7 +447,21 @@ object only if all of these hold:
 - `id` is in `grant.ids`, and bytes served under this share id stay under `max_bytes` (counted
   since the node started; a restart resets it, which the grant's expiry still bounds);
 - the share id is not revoked: `revoke_share {share_id, until_ms}` from an authenticated
-  account device adds it to a list the node keeps until `until_ms`.
+  account device adds it to a list the node keeps until `until_ms`;
+- **one of `grant.home` says the share is still live.** The node asks with
+  `share_status {account, share_id}` (no `auth`; a share id can't be guessed, and the answer
+  is one bit) and keeps the answer for 60 s, so a download costs one check a minute per node,
+  not one per shard. A home node answers *live* only for a share an owner registered with
+  `share_live`, not yet expired or revoked; anything else is *not live*. That answer is cached
+  like the other, not kept as a revocation, so a home node that hasn't been told of a share yet
+  can't stop it for a month. If no home node answers, the node keeps serving on its last *live*
+  answer for up to 10 min, then refuses: the check **fails closed**, so a home node that is down
+  for longer stops its links rather than leaving them open. A node that is itself one of the
+  home nodes looks in its own table.
+
+This is token introspection (RFC 7662) with the home node as the authority: revocation reaches
+every node within a minute, without the device that stopped the share having to reach them
+all, and with no new key to hand out. The cost is that links depend on a home node being up.
 
 The gateway never authenticates as an account and holds no device certificate, so it cannot
 `put`, `delete`, `list`, `has` or touch heads, and `info` tells it nothing account-specific.
@@ -493,9 +510,11 @@ continues the same session without spending a use.
 
 Tokens travel in headers, never in a URL. A **one-time link** is `uses = 1`: the first open
 spends it, the download may take as long as it needs within the limits above, and then the link
-is dead. **Expiry** is enforced twice: by the gateway, and by nodes when the grants lapse. **Stop sharing** deletes the share from the gateway (immediate) and sends
-`revoke_share` to its nodes (in case the gateway doesn't comply). The recipient keeps what they
-already downloaded; the app says so.
+is dead. **Expiry** is enforced twice: by the gateway, and by nodes when the grants lapse.
+**Stop sharing** deletes the share from the gateway (immediate), sends `revoke_share` to the
+home nodes (so every node holding its shards refuses within a minute, in case the gateway
+doesn't comply), and to the other nodes it can reach (so those refuse at once). The recipient
+keeps what they already downloaded; the app says so.
 
 **Friends' uplinks are not a free CDN.** Every grant has `max_bytes`; the gateway also limits
 per share and per client address. A link that is passed around runs out rather than draining
@@ -526,6 +545,7 @@ each release so it can be checked. The app is the stronger option for anyone who
 
 **Built (2026-12-02):** `ursa-core::share` (the secret and its keys, the share manifest,
 grants, registration and stop); `share_grant`, `get_shared` and `revoke_share` on nodes; the
+home node's `share_live` and `share_status`, and nodes checking with it (2026-12-11); the
 `ursa-gateway` crate with its image, chart and `release-gateway.yml`. The gateway's API:
 `POST /api/shares` (a signed registration), `POST /api/shares/{id}/stop`, `GET /api/gateway`
 (its endpoint id, which grants name), and for the reader `POST /s/{id}/challenge`,

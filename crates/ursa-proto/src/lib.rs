@@ -20,6 +20,10 @@
 //! signed by the account, names this node and the connection's own endpoint id, expires, and
 //! caps the bytes served under its share. `revoke_share` (an authenticated account) stops one
 //! of the account's shares here whatever grants exist.
+//!
+//! **Is a share still live?** An owner tells its home nodes with `share_live`. A node serving a
+//! share asks one of the home nodes its grant names with `share_status` (no `auth`), and keeps
+//! the answer for a minute: revocation reaches every node through the home nodes.
 
 use std::str::FromStr;
 
@@ -102,6 +106,18 @@ pub enum Request {
     RevokeShare {
         share: ShareId,
     },
+    /// An owner's share is live until `until_ms`: this node, one of the account's home nodes,
+    /// answers `share_status` for it.
+    ShareLive {
+        share: ShareId,
+        until_ms: i64,
+    },
+    /// Whether one of an account's shares is live, asked of its home node by a node serving it.
+    /// Needs no `auth`. Answered in [`Response::live`].
+    ShareStatus {
+        account: AccountId,
+        share: ShareId,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -130,6 +146,9 @@ pub struct Response {
     pub deleted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freed: Option<u64>,
+    /// For `share_status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 /// An object as a node lists it.
@@ -394,6 +413,17 @@ impl NodeClient {
     /// Stops one of this account's shares on the node.
     pub async fn revoke_share(&self, share: ShareId) -> Result<()> {
         self.call(&Request::RevokeShare { share }, None).await.map(|_| ())
+    }
+
+    /// Tells this home node one of the account's shares is live until `until_ms`.
+    pub async fn share_live(&self, share: ShareId, until_ms: i64) -> Result<()> {
+        self.call(&Request::ShareLive { share, until_ms }, None).await.map(|_| ())
+    }
+
+    /// Asks a home node whether one of its account's shares is live.
+    pub async fn share_status(&self, account: AccountId, share: ShareId) -> Result<bool> {
+        let (r, _) = self.call(&Request::ShareStatus { account, share }, None).await?;
+        r.live.ok_or_else(|| anyhow!("node sent no share status"))
     }
 
     pub async fn has(&self, ids: Vec<ObjectId>) -> Result<Vec<bool>> {

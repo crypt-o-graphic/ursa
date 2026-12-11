@@ -130,6 +130,7 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow!("bind UDP port {}: {e}", args.port))?;
     }
     let endpoint = builder.bind().await.context("bind the endpoint")?;
+    node.set_endpoint(endpoint.clone());
     let router = Router::builder(endpoint.clone()).accept(ALPN, node.clone()).spawn();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online()).await;
 

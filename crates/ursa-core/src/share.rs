@@ -34,6 +34,8 @@ pub const MAX_GRANT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 pub const CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 /// Most shard ids one grant may name (keeps a grant well under the protocol's header limit).
 pub const MAX_GRANT_IDS: usize = 12_000;
+/// Most home nodes one grant may name for the node to ask whether the share is live.
+pub const MAX_GRANT_HOMES: usize = 8;
 
 const MANIFEST_AAD: &[u8] = b"ursa share manifest v1";
 const OPEN_CONTEXT: &[u8] = b"ursa share open v1";
@@ -330,6 +332,9 @@ pub struct GrantBody {
     pub node: String,
     /// The only endpoint that may present it: the gateway's id, hex.
     pub audience: String,
+    /// The account's home nodes: the node asks one of them whether the share is still live
+    /// (`share_status`) before serving, and again every minute.
+    pub home: Vec<crate::head::NodeRef>,
     pub not_before_ms: i64,
     pub expires_ms: i64,
     /// The objects on `node` it covers.
@@ -364,6 +369,8 @@ pub enum GrantError {
     TooLong,
     #[error("the grant names no objects, or too many")]
     BadIds,
+    #[error("the grant names no home node to check it with, or too many")]
+    BadHome,
     #[error("the grant's signature does not verify")]
     Signature,
 }
@@ -402,6 +409,9 @@ impl ShareGrant {
         }
         if b.ids.is_empty() || b.ids.len() > MAX_GRANT_IDS {
             return Err(GrantError::BadIds);
+        }
+        if b.home.is_empty() || b.home.len() > MAX_GRANT_HOMES {
+            return Err(GrantError::BadHome);
         }
         if !b.account.verify(GRANT_CONTEXT, &serde_json::to_vec(b).expect("grant serializes"), &self.sig) {
             return Err(GrantError::Signature);
@@ -548,6 +558,7 @@ mod tests {
             account: account.public().clone(),
             node: NODE.into(),
             audience: GATEWAY.into(),
+            home: vec![crate::head::NodeRef { id: "dd44".into(), ticket: None, label: String::new() }],
             not_before_ms: NOW,
             expires_ms: NOW + 7 * 24 * 3600 * 1000,
             ids: vec![ObjectId::of(b"shard")],
@@ -676,6 +687,7 @@ mod tests {
         assert_eq!(later.check(NODE, GATEWAY, NOW), Err(GrantError::NotYet));
         assert_eq!(later.check(NODE, GATEWAY, NOW + MAX_GRANT_MS), Ok(()));
         assert_eq!(grant(&a, |b| b.ids.clear()).check(NODE, GATEWAY, NOW), Err(GrantError::BadIds));
+        assert_eq!(grant(&a, |b| b.home.clear()).check(NODE, GATEWAY, NOW), Err(GrantError::BadHome));
     }
 
     #[test]

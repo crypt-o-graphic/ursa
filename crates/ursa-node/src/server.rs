@@ -2,19 +2,24 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use iroh::Endpoint;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 use ursa_core::ObjectId;
 use ursa_core::account::AccountId;
-use ursa_core::head::Head;
+use ursa_core::head::{Head, NodeRef};
 use ursa_core::share::{CLOCK_SKEW_MS, MAX_GRANT_MS, ShareGrant, ShareId};
-use ursa_proto::{GrantInfo, MAX_OBJECT, NodeInfo, Request, Response, Role, read_body, read_header, write_header};
+use ursa_proto::{
+    GrantInfo, MAX_OBJECT, NodeClient, NodeInfo, Request, Response, Role, parse_addr, read_body, read_header,
+    write_header,
+};
 
-use crate::store::{RevokedShare, Store};
+use crate::store::{LiveShare, RevokedShare, Store};
 use crate::uptime::{HEARTBEAT_MS, Uptime};
 
 #[derive(Debug, Clone)]
@@ -41,7 +46,52 @@ struct Inner {
     revoked: RwLock<HashMap<(AccountId, ShareId), i64>>,
     /// Bytes served under each share since the node started (checked against the grant's cap).
     served: Mutex<HashMap<(AccountId, ShareId), u64>>,
+    /// As a home node: shares its owners made live, and until when.
+    live: RwLock<HashMap<(AccountId, ShareId), i64>>,
+    /// As a node serving shares: what their home nodes last said.
+    status: Mutex<HashMap<ShareKey, Arc<Mutex<Status>>>>,
+    /// The node's own endpoint, to ask home nodes with. Set once it is bound.
+    endpoint: OnceLock<Endpoint>,
+    /// [`StatusTiming::default`] unless set.
+    timing: OnceLock<StatusTiming>,
 }
+
+/// How often a serving node asks a share's home node, and how long it trusts the last answer.
+#[derive(Debug, Clone, Copy)]
+pub struct StatusTiming {
+    /// A home node's answer is kept this long.
+    pub check_every_ms: i64,
+    /// With no home node answering, a share last said to be live keeps being served this long.
+    pub grace_ms: i64,
+    /// After every home node failed to answer, wait this long before trying again.
+    pub retry_ms: i64,
+    /// How long one home node gets to answer.
+    pub ask_timeout: Duration,
+}
+
+impl Default for StatusTiming {
+    fn default() -> Self {
+        Self { check_every_ms: 60_000, grace_ms: 10 * 60_000, retry_ms: 10_000, ask_timeout: Duration::from_secs(10) }
+    }
+}
+
+/// A serving node's view of one share's home-node status.
+#[derive(Debug, Default)]
+struct Status {
+    /// When a home node last answered, and what.
+    answered_ms: Option<i64>,
+    live: bool,
+    /// When a home node last said it was live.
+    live_ms: Option<i64>,
+    /// When every home node last failed to answer.
+    failed_ms: Option<i64>,
+}
+
+/// A share, named by its account and id.
+type ShareKey = (AccountId, ShareId);
+
+/// Most share statuses a serving node keeps; past this it forgets the stalest.
+const MAX_STATUSES: usize = 10_000;
 
 /// Most share grants one connection may hold at once.
 const MAX_GRANTS_PER_CONNECTION: usize = 64;
@@ -57,6 +107,7 @@ struct Session {
 /// A grant that checked out when it was presented.
 struct Presented {
     account: AccountId,
+    home: Vec<NodeRef>,
     ids: HashSet<ObjectId>,
     max_bytes: u64,
     expires_ms: i64,
@@ -81,6 +132,13 @@ impl Node {
             .filter(|r| r.until_ms > now)
             .map(|r| ((r.account, r.share), r.until_ms))
             .collect();
+        let live = store
+            .live_shares()
+            .await?
+            .into_iter()
+            .filter(|l| l.until_ms > now)
+            .map(|l| ((l.account, l.share), l.until_ms))
+            .collect();
         info!(owners = owners.len(), grants = grants.len(), accounts_with_data = usage.len(), "store opened");
         let mut uptime = store.uptime().await?;
         uptime.start(now_ms());
@@ -98,6 +156,10 @@ impl Node {
                 capacity: OnceLock::new(),
                 revoked: RwLock::new(revoked),
                 served: Mutex::new(HashMap::new()),
+                live: RwLock::new(live),
+                status: Mutex::new(HashMap::new()),
+                endpoint: OnceLock::new(),
+                timing: OnceLock::new(),
             }),
         };
         // Extend the current span once a minute, so a stop shows as a gap.
@@ -126,6 +188,21 @@ impl Node {
             let _ = self.inner.capacity.set(c);
         }
         self
+    }
+
+    /// Sets how share statuses are checked, once.
+    pub fn with_status_timing(self, timing: StatusTiming) -> Self {
+        let _ = self.inner.timing.set(timing);
+        self
+    }
+
+    fn timing(&self) -> StatusTiming {
+        self.inner.timing.get().copied().unwrap_or_default()
+    }
+
+    /// The endpoint the node is served on, which it also dials home nodes from.
+    pub fn set_endpoint(&self, endpoint: Endpoint) {
+        let _ = self.inner.endpoint.set(endpoint);
     }
 
     pub async fn claimed(&self) -> bool {
@@ -193,6 +270,142 @@ impl Node {
         self.inner.revoked.read().await.get(&(*account, *share)).is_some_and(|until| *until > now_ms())
     }
 
+    /// Refuses the share here until every grant for it has expired, and stops answering for it
+    /// as its home node.
+    async fn record_revoked(&self, account: AccountId, share: ShareId) -> Result<()> {
+        let now = now_ms();
+        {
+            let mut revoked = self.inner.revoked.write().await;
+            let mut next = revoked.clone();
+            next.retain(|_, until| *until > now);
+            // Every grant for it ends by then (`ShareGrant::check`).
+            next.insert((account, share), now + MAX_GRANT_MS + CLOCK_SKEW_MS);
+            let list: Vec<RevokedShare> = next
+                .iter()
+                .map(|((account, share), until_ms)| RevokedShare {
+                    account: *account,
+                    share: *share,
+                    until_ms: *until_ms,
+                })
+                .collect();
+            self.inner.store.set_revoked_shares(&list).await?;
+            *revoked = next;
+        }
+        if self.inner.live.read().await.contains_key(&(account, share)) {
+            self.set_live(account, share, None).await?;
+        }
+        Ok(())
+    }
+
+    /// As a home node: records a share as live until `until`, or (`None`) no longer.
+    async fn set_live(&self, account: AccountId, share: ShareId, until: Option<i64>) -> Result<()> {
+        let now = now_ms();
+        let mut live = self.inner.live.write().await;
+        let mut next = live.clone();
+        next.retain(|_, until| *until > now);
+        match until {
+            Some(u) => next.insert((account, share), u),
+            None => next.remove(&(account, share)),
+        };
+        let list: Vec<LiveShare> = next
+            .iter()
+            .map(|((account, share), until_ms)| LiveShare { account: *account, share: *share, until_ms: *until_ms })
+            .collect();
+        self.inner.store.set_live_shares(&list).await?;
+        *live = next;
+        Ok(())
+    }
+
+    /// As a home node: whether one of its owners' shares is live. Anything it was not told is not.
+    async fn answers_live(&self, account: &AccountId, share: &ShareId) -> bool {
+        self.role(account).await.0 == Role::Owner
+            && self.inner.live.read().await.get(&(*account, *share)).is_some_and(|until| *until > now_ms())
+            && !self.is_revoked(account, share).await
+    }
+
+    /// As a node serving a share: whether one of its home nodes says it is still live, from a
+    /// recent answer or by asking. Fails closed: with no home node answering, a share is served
+    /// on its last "live" for [`StatusTiming::grace_ms`], and then refused.
+    async fn confirm_live(&self, account: AccountId, share: ShareId, home: &[NodeRef]) -> Result<(), String> {
+        const STOPPED: &str = "this share was stopped";
+        if home.iter().any(|h| h.id.eq_ignore_ascii_case(&self.inner.node_id)) {
+            return if self.answers_live(&account, &share).await { Ok(()) } else { Err(STOPPED.into()) };
+        }
+        let t = self.timing();
+        let entry = {
+            let mut map = self.inner.status.lock().await;
+            if map.len() >= MAX_STATUSES && !map.contains_key(&(account, share)) {
+                let now = now_ms();
+                map.retain(|_, s| s.try_lock().map_or(true, |s| s.answered_ms.is_some_and(|a| now - a < t.grace_ms)));
+            }
+            map.entry((account, share)).or_default().clone()
+        };
+        // One ask at a time per share: the others wait for its answer.
+        let mut st = entry.lock().await;
+        let now = now_ms();
+        let fresh = st.answered_ms.is_some_and(|a| now - a < t.check_every_ms);
+        let backing_off = st.failed_ms.is_some_and(|f| now - f < t.retry_ms);
+        if !fresh && !backing_off {
+            match self.ask_home(account, share, home).await {
+                Ok(live) => {
+                    st.answered_ms = Some(now);
+                    st.live = live;
+                    st.failed_ms = None;
+                    // "Not live" is only cached, never kept as a revocation: a home node that has
+                    // not been told of the share yet, or lost its table, must not stop it for a month.
+                    if live {
+                        st.live_ms = Some(now);
+                    } else {
+                        debug!(account = %account.short(), share = %share.short(), "home node says the share is not live");
+                    }
+                }
+                Err(e) => {
+                    warn!(account = %account.short(), share = %share.short(), "no home node answered: {e:#}");
+                    st.failed_ms = Some(now);
+                }
+            }
+            let fresh = st.answered_ms.is_some_and(|a| now - a < t.check_every_ms);
+            if fresh {
+                return if st.live { Ok(()) } else { Err(STOPPED.into()) };
+            }
+        } else if fresh {
+            return if st.live { Ok(()) } else { Err(STOPPED.into()) };
+        }
+        // No current answer: serve on a recent "live", or refuse.
+        if st.live && st.live_ms.is_some_and(|l| now - l < t.grace_ms) {
+            Ok(())
+        } else {
+            Err("cannot confirm the share with its home node".into())
+        }
+    }
+
+    /// Asks the home nodes in turn; the first answer counts.
+    async fn ask_home(&self, account: AccountId, share: ShareId, home: &[NodeRef]) -> Result<bool> {
+        let endpoint = self.inner.endpoint.get().ok_or_else(|| anyhow!("the node has no endpoint yet"))?;
+        let mut last = anyhow!("no home nodes");
+        for h in home {
+            let addr = match parse_addr(h.ticket.as_deref().unwrap_or(&h.id)) {
+                Ok(a) => a,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let ask = async {
+                let c = NodeClient::connect_anonymous(endpoint, addr).await?;
+                let live = c.share_status(account, share).await;
+                c.connection().close(0u32.into(), b"done");
+                live
+            };
+            match tokio::time::timeout(self.timing().ask_timeout, ask).await {
+                Ok(Ok(live)) => return Ok(live),
+                Ok(Err(e)) => last = e.context(format!("home node {}", h.id)),
+                Err(_) => last = anyhow!("home node {} did not answer in time", h.id),
+            }
+        }
+        Err(last)
+    }
+
     /// Checks a share grant and keeps it for the rest of the connection.
     async fn present(&self, who: &str, session: &Mutex<Session>, grant: &ShareGrant) -> Response {
         let b = &grant.body;
@@ -207,6 +420,9 @@ impl Node {
         if self.is_revoked(&account, &b.share).await {
             return Response::err("this share was stopped");
         }
+        if let Err(e) = self.confirm_live(account, b.share, &b.home).await {
+            return Response::err(e);
+        }
         let mut s = session.lock().await;
         if !s.shares.contains_key(&b.share) && s.shares.len() >= MAX_GRANTS_PER_CONNECTION {
             return Response::err("too many share grants on one connection");
@@ -215,6 +431,7 @@ impl Node {
             b.share,
             Arc::new(Presented {
                 account,
+                home: b.home.clone(),
                 ids: b.ids.iter().copied().collect(),
                 max_bytes: b.max_bytes,
                 expires_ms: b.expires_ms,
@@ -246,7 +463,7 @@ impl Node {
         } else if self.role(&p.account).await.0 == Role::None {
             Some("this node does not store for that account".to_string())
         } else {
-            None
+            self.confirm_live(p.account, share, &p.home).await.err()
         };
         if let Some(e) = refusal {
             return reply(send, &Response::err(e)).await;
@@ -301,6 +518,10 @@ impl Node {
                 return reply(send, &resp).await;
             }
             Request::GetShared { share, id } => return self.get_shared(session, send, *share, *id).await,
+            Request::ShareStatus { account, share } => {
+                let live = self.answers_live(account, share).await;
+                return reply(send, &Response { live: Some(live), ..Response::ok() }).await;
+            }
             _ => {}
         }
         let Some(account) = session.lock().await.account else {
@@ -309,9 +530,11 @@ impl Node {
         let (role, quota) = self.role(&account).await;
 
         let resp = match req {
-            Request::Auth { .. } | Request::Info | Request::ShareGrant { .. } | Request::GetShared { .. } => {
-                unreachable!()
-            }
+            Request::Auth { .. }
+            | Request::Info
+            | Request::ShareGrant { .. }
+            | Request::GetShared { .. }
+            | Request::ShareStatus { .. } => unreachable!(),
             Request::Claim { code } => {
                 if !constant_time_eq(code.as_bytes(), self.inner.claim_code.as_bytes()) {
                     warn!(%who, "claim with a wrong code");
@@ -355,24 +578,22 @@ impl Node {
             }
             _ if role == Role::None => Response::err("this node has not granted your account any space"),
             Request::RevokeShare { share } => {
-                let now = now_ms();
-                let mut revoked = self.inner.revoked.write().await;
-                let mut next = revoked.clone();
-                next.retain(|_, until| *until > now);
-                // Every grant for it ends by then (`ShareGrant::check`).
-                next.insert((account, share), now + MAX_GRANT_MS + CLOCK_SKEW_MS);
-                let list: Vec<RevokedShare> = next
-                    .iter()
-                    .map(|((account, share), until_ms)| RevokedShare {
-                        account: *account,
-                        share: *share,
-                        until_ms: *until_ms,
-                    })
-                    .collect();
-                store.set_revoked_shares(&list).await?;
-                *revoked = next;
+                self.record_revoked(account, share).await?;
                 info!(account = %account.short(), share = %share.short(), "share stopped");
                 Response::ok()
+            }
+            Request::ShareLive { share, until_ms } => {
+                if role != Role::Owner {
+                    Response::err("only an owner's home node answers for its shares")
+                } else if until_ms <= now_ms() {
+                    Response::err("that share has already expired")
+                } else if self.is_revoked(&account, &share).await {
+                    Response::err("this share was stopped")
+                } else {
+                    self.set_live(account, share, Some(until_ms)).await?;
+                    debug!(account = %account.short(), share = %share.short(), until_ms, "share live");
+                    Response::ok()
+                }
             }
             Request::Put { id, len } => {
                 if len > MAX_OBJECT {
@@ -557,12 +778,15 @@ mod tests {
         use iroh::endpoint::{RelayMode, presets};
         use iroh::protocol::Router;
         use iroh::{Endpoint, EndpointAddr};
+        use std::time::Duration;
         use ursa_core::ObjectId;
         use ursa_core::account::{Account, DeviceCert};
-        use ursa_core::share::{GrantBody, ShareGrant, ShareId, ShareSecret};
-        use ursa_proto::{ALPN, NodeClient};
 
-        use crate::server::{Node, now_ms};
+        use ursa_core::head::NodeRef;
+        use ursa_core::share::{GrantBody, ShareGrant, ShareId, ShareSecret};
+        use ursa_proto::{ALPN, NodeClient, ticket_of};
+
+        use crate::server::{Node, StatusTiming, now_ms};
         use crate::store::Store;
 
         const CODE: &str = "test-claim-code-0123456789";
@@ -574,26 +798,65 @@ mod tests {
         struct World {
             node_id: String,
             addr: EndpointAddr,
-            _router: Router,
-            owner: Account,
+            router: Router,
+            owner: std::sync::Arc<Account>,
             device: NodeClient,
-            _device_ep: Endpoint,
+            device_ep: Endpoint,
+            /// The home nodes grants name: this node, unless a test says otherwise.
+            home: Vec<NodeRef>,
         }
 
-        async fn world() -> World {
+        impl World {
+            fn node_ref(&self) -> NodeRef {
+                NodeRef { id: self.node_id.clone(), ticket: Some(ticket_of(&self.addr)), label: String::new() }
+            }
+
+            /// Another node for the same owner, checking shares with `timing`.
+            async fn another_node(&self, timing: StatusTiming) -> World {
+                let (node_id, addr, router) = serve(timing).await;
+                let cert = DeviceCert::issue(&self.owner, &self.device_ep.id().to_string(), "test", "test", now_ms());
+                let device = NodeClient::connect(&self.device_ep, addr.clone(), &cert).await.unwrap();
+                device.claim(CODE).await.unwrap();
+                World {
+                    node_id,
+                    addr,
+                    router,
+                    owner: self.owner.clone(),
+                    device,
+                    device_ep: self.device_ep.clone(),
+                    home: self.home.clone(),
+                }
+            }
+        }
+
+        async fn serve(timing: StatusTiming) -> (String, EndpointAddr, Router) {
             let dir = std::env::temp_dir().join(format!("ursa-share-test-{}", crate::server::new_claim_code()));
             let ep = endpoint().await;
             let node_id = ep.id().to_string();
-            let node = Node::new(Store::disk(dir), node_id.clone(), CODE.into()).await.unwrap();
+            let node =
+                Node::new(Store::disk(dir), node_id.clone(), CODE.into()).await.unwrap().with_status_timing(timing);
+            node.set_endpoint(ep.clone());
             let router = Router::builder(ep.clone()).accept(ALPN, node).spawn();
-            let addr = ep.addr();
+            (node_id, ep.addr(), router)
+        }
 
-            let owner = Account::generate();
+        async fn world() -> World {
+            let (node_id, addr, router) = serve(StatusTiming::default()).await;
+            let owner = std::sync::Arc::new(Account::generate());
             let device_ep = endpoint().await;
             let cert = DeviceCert::issue(&owner, &device_ep.id().to_string(), "test", "test", now_ms());
             let device = NodeClient::connect(&device_ep, addr.clone(), &cert).await.unwrap();
             device.claim(CODE).await.unwrap();
-            World { node_id, addr, _router: router, owner, device, _device_ep: device_ep }
+            let mut w = World { node_id, addr, router, owner, device, device_ep, home: Vec::new() };
+            w.home = vec![w.node_ref()];
+            w
+        }
+
+        /// A share its home node (this one) answers for, for an hour.
+        async fn live_share(w: &World) -> ShareId {
+            let share = ShareSecret::generate().id();
+            w.device.share_live(share, now_ms() + 3_600_000).await.unwrap();
+            share
         }
 
         fn grant(w: &World, share: ShareId, audience: &str, ids: Vec<ObjectId>, max_bytes: u64) -> ShareGrant {
@@ -606,6 +869,7 @@ mod tests {
                     account: w.owner.public().clone(),
                     node: w.node_id.clone(),
                     audience: audience.into(),
+                    home: w.home.clone(),
                     not_before_ms: now - 1000,
                     expires_ms: now + 3_600_000,
                     ids,
@@ -626,7 +890,7 @@ mod tests {
             let (xid, yid) = (ObjectId::of(&x), ObjectId::of(&y));
             w.device.put(xid, &x).await.unwrap();
             w.device.put(yid, &y).await.unwrap();
-            let share = ShareSecret::generate().id();
+            let share = live_share(&w).await;
 
             let gw_ep = endpoint().await;
             let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
@@ -651,7 +915,7 @@ mod tests {
             let x = b"shard x".to_vec();
             let xid = ObjectId::of(&x);
             w.device.put(xid, &x).await.unwrap();
-            let share = ShareSecret::generate().id();
+            let share = live_share(&w).await;
             let gw_ep = endpoint().await;
             let g = grant(&w, share, &gw_ep.id().to_string(), vec![xid], 1 << 20);
 
@@ -672,7 +936,7 @@ mod tests {
             let x = b"shard x".to_vec();
             let xid = ObjectId::of(&x);
             w.device.put(xid, &x).await.unwrap();
-            let share = ShareSecret::generate().id();
+            let share = live_share(&w).await;
             let gw_ep = endpoint().await;
             let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
             let g = grant(&w, share, &gw_ep.id().to_string(), vec![xid], 1 << 20);
@@ -695,6 +959,81 @@ mod tests {
             let mut g = grant(&w, ShareSecret::generate().id(), &gw_ep.id().to_string(), vec![ObjectId::of(b"x")], 1);
             g = ShareGrant::issue(&stranger, g.body);
             refused(gw.share_grant(&g).await, "does not store for that account").await;
+        }
+
+        #[tokio::test]
+        async fn a_share_its_home_node_was_never_told_of_is_refused() {
+            let w = world().await;
+            let x = b"shard x".to_vec();
+            let xid = ObjectId::of(&x);
+            w.device.put(xid, &x).await.unwrap();
+            let share = ShareSecret::generate().id();
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, w.addr.clone()).await.unwrap();
+            refused(gw.share_grant(&grant(&w, share, &gw_ep.id().to_string(), vec![xid], 1 << 20)).await, "stopped")
+                .await;
+            // Only an authenticated owner can make one live; anyone may ask.
+            refused(gw.share_live(share, now_ms() + 60_000).await, "authenticate first").await;
+            assert!(!gw.share_status(w.owner.id(), share).await.unwrap());
+            w.device.share_live(share, now_ms() + 60_000).await.unwrap();
+            assert!(gw.share_status(w.owner.id(), share).await.unwrap());
+            // A stopped share cannot be made live again.
+            w.device.revoke_share(share).await.unwrap();
+            assert!(!gw.share_status(w.owner.id(), share).await.unwrap());
+            refused(w.device.share_live(share, now_ms() + 60_000).await, "stopped").await;
+        }
+
+        #[tokio::test]
+        async fn stopping_a_share_on_its_home_node_reaches_the_other_nodes() {
+            let home = world().await;
+            let timing = StatusTiming { check_every_ms: 200, retry_ms: 0, ..StatusTiming::default() };
+            let pool = home.another_node(timing).await;
+            let x = b"shard x".to_vec();
+            let xid = ObjectId::of(&x);
+            pool.device.put(xid, &x).await.unwrap();
+            let share = ShareSecret::generate().id();
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, pool.addr.clone()).await.unwrap();
+            let g = grant(&pool, share, &gw_ep.id().to_string(), vec![xid], 1 << 20);
+
+            // The home node has not been told: the pool node refuses, and asks again later.
+            refused(gw.share_grant(&g).await, "stopped").await;
+            home.device.share_live(share, now_ms() + 3_600_000).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            gw.share_grant(&g).await.unwrap();
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+
+            // Stopped on the home node alone: the pool node serves out its cached answer, then refuses.
+            home.device.revoke_share(share).await.unwrap();
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            refused(gw.get_shared(share, xid).await, "stopped").await;
+        }
+
+        #[tokio::test]
+        async fn with_the_home_node_gone_a_share_ends_after_the_grace() {
+            let home = world().await;
+            let timing = StatusTiming {
+                check_every_ms: 100,
+                grace_ms: 1500,
+                retry_ms: 0,
+                ask_timeout: Duration::from_millis(300),
+            };
+            let pool = home.another_node(timing).await;
+            let x = b"shard x".to_vec();
+            let xid = ObjectId::of(&x);
+            pool.device.put(xid, &x).await.unwrap();
+            let share = live_share(&home).await;
+            let gw_ep = endpoint().await;
+            let gw = NodeClient::connect_anonymous(&gw_ep, pool.addr.clone()).await.unwrap();
+            gw.share_grant(&grant(&pool, share, &gw_ep.id().to_string(), vec![xid], 1 << 20)).await.unwrap();
+
+            home.router.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Unanswered, but inside the grace.
+            assert_eq!(gw.get_shared(share, xid).await.unwrap(), x);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            refused(gw.get_shared(share, xid).await, "cannot confirm").await;
         }
     }
 }

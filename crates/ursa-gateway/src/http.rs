@@ -333,6 +333,7 @@ mod tests {
         let node_ep = endpoint().await;
         let node_id = node_ep.id().to_string();
         let node = Node::new(Store::disk(tmp("node")), node_id.clone(), CODE.into()).await.unwrap();
+        node.set_endpoint(node_ep.clone());
         let node_router = Router::builder(node_ep.clone()).accept(ALPN, node).spawn();
         let owner = Account::generate();
         let device_ep = endpoint().await;
@@ -381,6 +382,8 @@ mod tests {
             }],
         );
         let now = now_ms();
+        // The node is the account's home node too: it answers for the share.
+        device.share_live(keys.id, now + 3_600_000).await.unwrap();
         let grant = ShareGrant::issue(
             &owner,
             GrantBody {
@@ -389,6 +392,7 @@ mod tests {
                 account: owner.public().clone(),
                 node: node_id.clone(),
                 audience: gw_id,
+                home: vec![ursa_core::head::NodeRef { id: node_id.clone(), ticket: None, label: String::new() }],
                 not_before_ms: now - 1000,
                 expires_ms: now + 3_600_000,
                 ids: shards.iter().map(|s| s.id).collect(),
