@@ -105,6 +105,17 @@ helm install ursa-gateway oci://ghcr.io/unrealjune/charts/ursa-gateway \
 
 Keep `URSA_SECRET_KEY`: every link's grants name it. `GET /api/gateway` reports its endpoint id.
 
+Point an account at it once (every device follows), then make and stop links:
+
+```sh
+ursa gateway https://share.example.com
+ursa share Photos/2024 notes.txt --days 7 --uses 3   # prints the link
+ursa shares                                          # id, state, expiry, name, link
+ursa unshare <id>
+```
+
+Builds made with `URSA_DEFAULT_GATEWAY` set use that gateway until an account picks another.
+
 ## Build from source
 
 You need stable Rust. Then:

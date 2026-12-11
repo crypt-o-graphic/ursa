@@ -126,6 +126,34 @@ enum Cmd {
     },
     /// Republish the account's locator record.
     Publish,
+    /// Make a share link to files and folders (library paths), for someone without Ursa.
+    /// Prints the link.
+    Share {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// What the link is called (default: from what it holds).
+        #[arg(long, default_value = "")]
+        name: String,
+        /// How many days it lasts (at most 30).
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        /// How many times it may be opened (default: until it expires).
+        #[arg(long)]
+        uses: Option<u32>,
+        /// Ask for this passphrase when it is opened.
+        #[arg(long, env = "URSA_SHARE_PASSPHRASE", hide_env_values = true)]
+        passphrase: Option<String>,
+    },
+    /// List this account's share links: id, expiry, name, link.
+    Shares,
+    /// Stop a share link (by the id `shares` prints).
+    Unshare { id: String },
+    /// Show the share gateway new links use, or set it (`--reset`: the built-in one).
+    Gateway {
+        url: Option<String>,
+        #[arg(long, conflicts_with = "url")]
+        reset: bool,
+    },
     /// Choose the code for this account's files: any K of N pieces rebuild a file. --auto
     /// goes back to picking it from the pool's size. Run `recode` to move existing files.
     Protection {
@@ -490,6 +518,52 @@ async fn run(cli: &Cli, device: &Arc<Device>, platform: &str) -> Result<()> {
         Cmd::Publish => {
             let s = session(cli, device, platform).await?;
             println!("published to {} relay(s)", s.publish_locator().await?);
+        }
+        Cmd::Share { paths, name, days, uses, passphrase } => {
+            let s = session(cli, device, platform).await?;
+            let mut opts = ursa_client::ShareOptions {
+                name: name.clone(),
+                expires_in_ms: (days * 24.0 * 3600.0 * 1000.0) as i64,
+                uses: *uses,
+                passphrase: passphrase.clone(),
+                ..Default::default()
+            };
+            for p in paths {
+                match find(&s, p).await?.with_context(|| format!("nothing at {p}"))? {
+                    Found::Folder(None) => bail!("share folders inside the library, not the whole of it"),
+                    Found::Folder(Some(id)) => opts.folders.push(id),
+                    Found::File(id) => opts.files.push(id),
+                }
+            }
+            let link = s.share(opts).await?;
+            eprintln!("{} ({} files), until {}", link.name, link.files, link.expires_ms);
+            println!("{}", link.url);
+        }
+        Cmd::Shares => {
+            let s = session(cli, device, platform).await?;
+            for l in s.shares().await {
+                let state = if l.expired { "expired" } else { "live" };
+                println!("{}	{}	{}	{}	{}", l.id, state, l.expires_ms, l.name, l.url);
+            }
+        }
+        Cmd::Unshare { id } => {
+            let s = session(cli, device, platform).await?;
+            let r = s.stop_share(id).await?;
+            println!(
+                "stopped: gateway {}, {} home node(s), {} other node(s)",
+                if r.gateway { "yes" } else { "unreachable" },
+                r.home_nodes,
+                r.nodes
+            );
+        }
+        Cmd::Gateway { url, reset } => {
+            let s = session(cli, device, platform).await?;
+            if *reset {
+                s.set_gateway(None).await?;
+            } else if let Some(u) = url {
+                s.set_gateway(Some(u)).await?;
+            }
+            println!("{}", s.gateway().await.unwrap_or_else(|| "(none)".into()));
         }
     }
     Ok(())

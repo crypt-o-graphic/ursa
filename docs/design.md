@@ -550,8 +550,11 @@ home node's `share_live` and `share_status`, and nodes checking with it (2026-12
 `POST /api/shares` (a signed registration), `POST /api/shares/{id}/stop`, `GET /api/gateway`
 (its endpoint id, which grants name), and for the reader `POST /s/{id}/challenge`,
 `POST /s/{id}/open`, `GET /s/{id}/c/{n}`. Sessions live in the gateway's memory, so a restart
-ends them. **Still to build:** making, listing and stopping links in `ursa-client` and the apps,
-and the web reader (WebCrypto, BLAKE3 and Argon2id in wasm, service-worker streaming), which the
+ends them. **Built (2026-12-11):** `ursa-client::shares` makes, lists and stops links (each kept
+in the account head as a `ShareRecord`, with the account's gateway in `share_gateway`), and the
+FFI, `ursa-host` and the CLI (`share`, `shares`, `unshare`, `gateway`) expose it. A link lasts at
+most 30 days (a grant's longest life), and each node may serve twice the bytes it holds of it.
+**Still to build:** the share screens in the apps, and the web reader (WebCrypto, BLAKE3 and Argon2id in wasm, service-worker streaming), which the
 gateway serves from `URSA_WEB_DIR`.
 
 ## Networking: what to keep, what to write

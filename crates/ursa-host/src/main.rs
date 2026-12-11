@@ -10,6 +10,9 @@
 //! also emit events first: `{"event":"progress","id","done","total"}`, `{"event":"link_confirm",
 //! "id","code"}` while joining, and `{"event":"link_request","id","name","platform","code"}`
 //! while offering, answered with `link_decide`. Logs go to stderr.
+//!
+//! Share links: `shares`, `share` (`files`, `folders`, `name`, `expires_in_ms`, `uses`,
+//! `passphrase`), `stop_share {id}`, `share_gateway` and `set_share_gateway {url}`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,6 +122,19 @@ enum Command {
     },
     Delete {
         file_id: String,
+    },
+    /// The account's share links, newest first.
+    Shares,
+    /// Makes a share link (`ursa_client::ShareOptions`).
+    Share(ursa_client::ShareOptions),
+    StopShare {
+        id: String,
+    },
+    /// The gateway new links are made with (`null`: none set up).
+    ShareGateway,
+    SetShareGateway {
+        #[serde(default)]
+        url: Option<String>,
     },
     Repair,
     /// Everything the Pool and Usage screens show; `k`/`n` adds that shape to the choices.
@@ -439,6 +455,14 @@ async fn run(host: &Host, cmd: Command, out: &Out) -> Result<Value> {
         }
         Command::Delete { file_id } => {
             host.session().await?.delete(&file_id).await?;
+            Ok(json!({}))
+        }
+        Command::Shares => Ok(json!({ "shares": host.session().await?.shares().await })),
+        Command::Share(opts) => Ok(json!({ "share": host.session().await?.share(opts).await? })),
+        Command::StopShare { id } => Ok(serde_json::to_value(host.session().await?.stop_share(&id).await?)?),
+        Command::ShareGateway => Ok(json!({ "url": host.session().await?.gateway().await })),
+        Command::SetShareGateway { url } => {
+            host.session().await?.set_gateway(url.as_deref()).await?;
             Ok(json!({}))
         }
         Command::Storage { k, n } => {
