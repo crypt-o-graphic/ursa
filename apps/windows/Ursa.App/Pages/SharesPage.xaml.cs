@@ -31,7 +31,7 @@ public sealed partial class SharesPage : Page
     {
         if (loading) return;
         loading = true;
-        Loading.IsActive = true;
+        LoadingRing.IsActive = true;
         RefreshButton.IsEnabled = false;
         EmptyState.Visibility = Visibility.Collapsed;
         try
@@ -52,7 +52,7 @@ public sealed partial class SharesPage : Page
         }
         finally
         {
-            Loading.IsActive = false;
+            LoadingRing.IsActive = false;
             RefreshButton.IsEnabled = true;
             loading = false;
         }
