@@ -119,6 +119,7 @@ public sealed partial class GalleryPage : Page
         int n = Gallery.SelectedItems.Count;
         DownloadButton.IsEnabled = n > 0;
         DeleteButton.IsEnabled = n > 0;
+        ShareButton.IsEnabled = n > 0;
         DownloadButton.Label = n > 1 ? $"Download {n}" : "Download";
         DeleteButton.Label = n > 1 ? $"Delete {n}" : "Delete";
     }
@@ -258,6 +259,15 @@ public sealed partial class GalleryPage : Page
         DispatcherQueue.TryEnqueue(() => Gallery.ScrollView?.ScrollTo(0, offset, new ScrollingScrollOptions(ScrollingAnimationMode.Disabled)));
     }
 
+    private async void OnShare(object sender, RoutedEventArgs e) => await ShareAsync(Selected);
+
+    private async Task ShareAsync(IReadOnlyList<GalleryItem> items)
+    {
+        if (items.Count == 0) return;
+        string what = items.Count == 1 ? items[0].Name : $"{items.Count} items";
+        await Guard(() => ShareDialog.ShowAsync(XamlRoot, [.. items.Select(i => i.FileId)], [], what));
+    }
+
     private async void OnRefresh(object sender, RoutedEventArgs e) => await Guard(Library.RefreshAsync);
 
     private async void OnRefreshAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -378,6 +388,11 @@ public sealed partial class GalleryPage : Page
     private async void OnViewerDownload(object sender, RoutedEventArgs e)
     {
         if (viewing is { } item) await DownloadAsync([item]);
+    }
+
+    private async void OnViewerShare(object sender, RoutedEventArgs e)
+    {
+        if (viewing is { } item) await ShareAsync([item]);
     }
 
     private async void OnViewerDelete(object sender, RoutedEventArgs e)

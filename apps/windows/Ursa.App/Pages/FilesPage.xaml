@@ -80,6 +80,12 @@
                         <FontIcon Glyph="&#xE896;" />
                     </AppBarButton.Icon>
                 </AppBarButton>
+                <AppBarButton x:Name="ShareButton" Label="Share link" Click="OnShare" IsEnabled="False"
+                              ToolTipService.ToolTip="Make a link anyone can open in a browser">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE72D;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="RenameButton" Label="Rename" Click="OnRename" IsEnabled="False"
                               ToolTipService.ToolTip="Rename (F2)">
                     <AppBarButton.Icon>

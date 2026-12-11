@@ -226,6 +226,30 @@
                 </StackPanel>
             </Border>
 
+            <!-- Share gateway -->
+            <TextBlock Text="Share gateway" Style="{StaticResource Section}" />
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="12">
+                    <TextBlock Style="{StaticResource Hint}"
+                               Text="Share links open in a browser through this gateway. Links you already made keep the gateway they were made with." />
+                    <StackPanel>
+                        <TextBlock Text="In use" />
+                        <TextBlock x:Name="GatewayCurrent" Text="…" FontFamily="Consolas" IsTextSelectionEnabled="True" Style="{StaticResource Hint}" />
+                    </StackPanel>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="GatewayUrl" PlaceholderText="https://…" FontFamily="Consolas"
+                                 AutomationProperties.Name="Share gateway URL" />
+                        <Button x:Name="GatewaySave" Grid.Column="1" Content="Save" Style="{StaticResource AccentButtonStyle}" Click="OnSaveGateway" />
+                        <Button x:Name="GatewayDefault" Grid.Column="2" Content="Use default" Click="OnDefaultGateway" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
             <!-- This PC -->
             <TextBlock Text="This PC" Style="{StaticResource Section}" />
             <Border Style="{StaticResource Card}">

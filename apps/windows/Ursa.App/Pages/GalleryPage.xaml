@@ -47,6 +47,12 @@
                         <FontIcon Glyph="&#xE896;" />
                     </AppBarButton.Icon>
                 </AppBarButton>
+                <AppBarButton x:Name="ShareButton" Label="Share link" Click="OnShare" IsEnabled="False"
+                              ToolTipService.ToolTip="Make a link anyone can open in a browser">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE72D;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="DeleteButton" Label="Delete" Click="OnDelete" IsEnabled="False">
                     <AppBarButton.Icon>
                         <FontIcon Glyph="&#xE74D;" />
@@ -172,6 +178,10 @@
                     <Button Click="OnViewerDownload" ToolTipService.ToolTip="Download" Style="{StaticResource SubtleButtonStyle}"
                             AutomationProperties.Name="Download">
                         <FontIcon Glyph="&#xE896;" FontSize="16" />
+                    </Button>
+                    <Button Click="OnViewerShare" ToolTipService.ToolTip="Share link" Style="{StaticResource SubtleButtonStyle}"
+                            AutomationProperties.Name="Share link">
+                        <FontIcon Glyph="&#xE72D;" FontSize="16" />
                     </Button>
                     <Button Click="OnViewerDelete" ToolTipService.ToolTip="Delete" Style="{StaticResource SubtleButtonStyle}"
                             AutomationProperties.Name="Delete">

@@ -181,6 +181,7 @@ public sealed partial class FilesPage : Page
         DownloadButton.IsEnabled = on && n > 0;
         DeleteButton.IsEnabled = on && n > 0;
         MoveButton.IsEnabled = on && n > 0;
+        ShareButton.IsEnabled = on && n > 0;
         RenameButton.IsEnabled = on && n == 1;
         OpenButton.IsEnabled = on && n == 1;
         DownloadButton.Label = n > 1 ? $"Download {n}" : "Download";
@@ -204,6 +205,7 @@ public sealed partial class FilesPage : Page
         }
         if (Selected.Count == 1) Add("Open", "", () => Activate(row));
         Add("Download", "", () => DownloadAsync(Selected));
+        Add("Share link…", "\uE72D", () => ShareAsync(Selected));
         Add("Rename", "", () => RenameAsync(row), Selected.Count == 1);
         Add("Move to…", "", () => MoveAsync(Selected));
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -344,6 +346,20 @@ public sealed partial class FilesPage : Page
             ? (object)new { op = "delete_folder", id = r.Folder!.Id }
             : new { op = "delete_file", file_id = r.File!.FileId }).ToList();
         await Guard(() => Library.EditAsync(edits));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Share
+
+    private async void OnShare(object sender, RoutedEventArgs e) => await ShareAsync(Selected);
+
+    private async Task ShareAsync(IReadOnlyList<FileRow> rows)
+    {
+        if (rows.Count == 0) return;
+        var files = rows.Where(r => !r.IsFolder).Select(r => r.File!.FileId).ToList();
+        var folders = rows.Where(r => r.IsFolder).Select(r => r.Folder!.Id).ToList();
+        string what = rows.Count == 1 ? rows[0].Name : $"{rows.Count} items";
+        await Guard(() => ShareDialog.ShowAsync(XamlRoot, files, folders, what));
     }
 
     // ---------------------------------------------------------------------------------
