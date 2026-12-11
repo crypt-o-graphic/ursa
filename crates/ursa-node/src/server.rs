@@ -1,7 +1,7 @@
 //! The node's side of `ursa/node/2`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -36,7 +36,7 @@ struct Inner {
     /// The most this node may store, all accounts together (`URSA_CAPACITY`). A bucket has no
     /// size of its own, so without this an S3 node reports none and devices treat it as
     /// unbounded; on disk it caps the filesystem's own size.
-    capacity: Option<u64>,
+    capacity: OnceLock<u64>,
     /// Shares their accounts stopped, and until when they are refused.
     revoked: RwLock<HashMap<(AccountId, ShareId), i64>>,
     /// Bytes served under each share since the node started (checked against the grant's cap).
@@ -95,7 +95,7 @@ impl Node {
                 usage: Mutex::new(usage),
                 heads: Mutex::new(()),
                 uptime: Mutex::new(uptime),
-                capacity: None,
+                capacity: OnceLock::new(),
                 revoked: RwLock::new(revoked),
                 served: Mutex::new(HashMap::new()),
             }),
@@ -119,10 +119,11 @@ impl Node {
         Ok(node)
     }
 
-    /// Sets [`Inner::capacity`]. Before the node is shared (cloned) only.
-    pub fn with_capacity(mut self, capacity: Option<u64>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.capacity = capacity;
+    /// Sets [`Inner::capacity`], once. (Not through `Arc::get_mut`: the heartbeat task's `Weak`
+    /// makes that always fail, which once left `URSA_CAPACITY` silently ignored.)
+    pub fn with_capacity(self, capacity: Option<u64>) -> Self {
+        if let Some(c) = capacity {
+            let _ = self.inner.capacity.set(c);
         }
         self
     }
@@ -170,7 +171,7 @@ impl Node {
             u.fraction(now_ms())
         };
         let (disk_total_bytes, disk_free_bytes) = match role {
-            Role::Owner => space(self.inner.store.disk_space(), self.inner.capacity, stored).unzip(),
+            Role::Owner => space(self.inner.store.disk_space(), self.inner.capacity.get().copied(), stored).unzip(),
             _ => (None, None),
         };
         NodeInfo {
