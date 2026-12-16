@@ -58,15 +58,9 @@ struct ShareSheet: View {
             creating
         } else if hasGateway == false {
             noGateway
-        } else if hasGateway == nil {
-            HStack {
-                Spacer()
-                ProgressView().controlSize(.small)
-                Spacer()
-            }
-            .frame(height: 80)
-            cancelRow
         } else {
+            // Shown while the gateway is still being asked for too (Create waits for it): the
+            // sheet takes its size from what it first shows, and a grouped form never grows it.
             form
             footer
         }
@@ -98,6 +92,7 @@ struct ShareSheet: View {
             passphraseRow
         }
         .formStyle(.grouped)
+        .frame(minHeight: 200)
         .disabled(working)
     }
 
@@ -150,15 +145,8 @@ struct ShareSheet: View {
                 Button("Create Link", action: create)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(working)
+                    .disabled(working || hasGateway == nil)
             }
-        }
-    }
-
-    private var cancelRow: some View {
-        HStack {
-            Spacer()
-            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
         }
     }
 
