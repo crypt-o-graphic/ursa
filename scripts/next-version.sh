@@ -22,23 +22,23 @@ esac
 case "$product" in
   node)
     prefix=node-v
-    paths=(crates ':(exclude)crates/ursa-ffi' ':(exclude)crates/ursa-gateway' Cargo.toml Cargo.lock .cargo docker/node.Dockerfile charts/ursa-node)
+    paths=(crates ':(exclude)crates/ursa-ffi' ':(exclude)crates/ursa-gateway' ':(exclude)crates/ursa-web' Cargo.toml Cargo.lock .cargo docker/node.Dockerfile charts/ursa-node)
     ;;
   gateway)
     prefix=gateway-v
-    paths=(crates/ursa-gateway crates/ursa-core crates/ursa-proto crates/ursa-telemetry Cargo.toml Cargo.lock .cargo docker/gateway.Dockerfile charts/ursa-gateway)
+    paths=(crates/ursa-gateway crates/ursa-core crates/ursa-proto crates/ursa-telemetry crates/ursa-web web Cargo.toml Cargo.lock .cargo docker/gateway.Dockerfile charts/ursa-gateway)
     ;;
   windows)
     prefix=windows-v
-    paths=(crates ':(exclude)crates/ursa-ffi' ':(exclude)crates/ursa-gateway' Cargo.toml Cargo.lock .cargo apps/windows)
+    paths=(crates ':(exclude)crates/ursa-ffi' ':(exclude)crates/ursa-gateway' ':(exclude)crates/ursa-web' Cargo.toml Cargo.lock .cargo apps/windows)
     ;;
   android)
     prefix=android-v
-    paths=(crates ':(exclude)crates/ursa-node' ':(exclude)crates/ursa-host' ':(exclude)crates/ursa-cli' ':(exclude)crates/ursa-gateway' Cargo.toml Cargo.lock .cargo apps/android)
+    paths=(crates ':(exclude)crates/ursa-node' ':(exclude)crates/ursa-host' ':(exclude)crates/ursa-cli' ':(exclude)crates/ursa-gateway' ':(exclude)crates/ursa-web' Cargo.toml Cargo.lock .cargo apps/android)
     ;;
   macos)
     prefix=macos-v
-    paths=(crates ':(exclude)crates/ursa-node' ':(exclude)crates/ursa-host' ':(exclude)crates/ursa-cli' ':(exclude)crates/ursa-gateway' Cargo.toml Cargo.lock .cargo apps/macos)
+    paths=(crates ':(exclude)crates/ursa-node' ':(exclude)crates/ursa-host' ':(exclude)crates/ursa-cli' ':(exclude)crates/ursa-gateway' ':(exclude)crates/ursa-web' Cargo.toml Cargo.lock .cargo apps/macos)
     ;;
   *)
     echo "unknown product: $product" >&2

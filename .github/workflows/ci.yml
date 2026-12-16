@@ -30,6 +30,30 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
+  # The web reader: its wasm core built and linted for the browser, and the page built from it.
+  # The gateway image builds it again to serve it (docker/gateway.Dockerfile).
+  web:
+    name: Web reader
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - name: wasm-bindgen version
+        id: bindgen
+        run: echo "v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.v }}
+      - run: cargo clippy --locked -p ursa-web --target wasm32-unknown-unknown -- -D warnings
+      - run: web/build.sh
+      - run: node --check web/src/reader.js
+
   # The Windows host is the one crate built for Windows; clippy there catches what Linux can't.
   rust-windows:
     name: Rust (Windows host)

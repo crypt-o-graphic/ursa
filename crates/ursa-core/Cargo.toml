@@ -19,7 +19,14 @@ blake3.workspace = true
 fastcdc.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# AES-256-GCM: ring natively; in the browser RustCrypto's, since ring's C needs a wasm C toolchain
+# (src/crypto.rs).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ring.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-gcm.workspace = true

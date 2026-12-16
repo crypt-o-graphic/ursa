@@ -7,3 +7,4 @@ apps/windows/**/obj/
 
 # Local secrets (scripts/env-pull.sh)
 .env.local
+web/dist/

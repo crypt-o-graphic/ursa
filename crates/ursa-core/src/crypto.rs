@@ -10,8 +10,12 @@
 //!   front of the ciphertext.
 //!
 //! ring's AES-GCM for now (S3 chose aws-lc-rs for bulk speed; ring is within 0-35% of it and
-//! builds everywhere without CMake or NASM). The swap is local to this module.
+//! builds everywhere without CMake or NASM). The swap is local to this module. In the browser
+//! (wasm, the web reader) it is RustCrypto's `aes-gcm`, since ring's C does not build there
+//! without a wasm C toolchain; both are the same AES-256-GCM, checked against each other in
+//! `ursa-web`'s tests.
 
+#[cfg(not(target_arch = "wasm32"))]
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
 use crate::{Error, ObjectId, Result};
@@ -120,11 +124,13 @@ pub(crate) fn open_with(key: &[u8; 32], ciphertext: &[u8], aad: &[u8]) -> Result
     open(key, ciphertext, aad)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cipher(key: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"))
 }
 
 /// The zero nonce is safe only because every key here encrypts exactly one plaintext.
+#[cfg(not(target_arch = "wasm32"))]
 fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(plaintext.len() + TAG_LEN);
     buf.extend_from_slice(plaintext);
@@ -134,6 +140,7 @@ fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
     buf
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open(key: &[u8; 32], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let mut buf = ciphertext.to_vec();
     let len = cipher(key)
@@ -142,6 +149,20 @@ fn open(key: &[u8; 32], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         .len();
     buf.truncate(len);
     Ok(buf)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    aes_gcm::Aes256Gcm::new(key.into()).encrypt(&[0u8; 12].into(), Payload { msg: plaintext, aad }).expect("seal")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn open(key: &[u8; 32], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    aes_gcm::Aes256Gcm::new(key.into())
+        .decrypt(&[0u8; 12].into(), Payload { msg: ciphertext, aad })
+        .map_err(|_| Error::Decrypt)
 }
 
 #[cfg(test)]
