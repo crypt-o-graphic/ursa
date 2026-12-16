@@ -65,32 +65,55 @@ internal static class ShareDialog
         AutomationProperties.SetName(opens, "Number of opens");
         limit.Toggled += (_, _) => opens.IsEnabled = limit.IsOn;
         var limitRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { limit, opens } };
-        var passphrase = new PasswordBox { Header = "Passphrase (optional)" };
+        // Plain text, not a PasswordBox: it is meant to be read and sent, and a passphrase nobody
+        // typed (a password manager's fill) makes a link that opens for no one.
+        var passphrase = new TextBox
+        {
+            Header = "Passphrase (optional)",
+            PlaceholderText = "None",
+            IsSpellCheckEnabled = false,
+            IsTextPredictionEnabled = false,
+        };
         var passHint = new TextBlock
         {
-            Text = "Send the passphrase separately from the link.",
+            Text = "With one, the link asks for it before showing anything. Send it separately from the link.",
             Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
             Foreground = Ui.Secondary,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, -8, 0, 0),
         };
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false, IsOpen = false };
+        // Shown in place of the form while the link is made, so the dialog never just sits there.
         var working = new StackPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Visibility = Visibility.Collapsed,
+            Spacing = 12,
+            MinWidth = 380,
+            Padding = new Thickness(0, 24, 0, 24),
+            HorizontalAlignment = HorizontalAlignment.Center,
             Children =
             {
-                new ProgressRing { IsActive = true, Width = 16, Height = 16 },
-                new TextBlock { Text = "Making the link…", VerticalAlignment = VerticalAlignment.Center },
+                new ProgressRing { IsActive = true, Width = 40, Height = 40 },
+                new TextBlock
+                {
+                    Text = "Creating the link…",
+                    Style = (Style)Application.Current.Resources["SubtitleTextBlockStyle"],
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
+                new TextBlock
+                {
+                    Text = "Encrypting the file list, telling your home nodes, and registering it with the gateway. This takes a few seconds.",
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center,
+                    Foreground = Ui.Secondary,
+                    MaxWidth = 380,
+                },
             },
         };
         var form = new StackPanel
         {
             Spacing = 16,
             MinWidth = 380,
-            Children = { nameBox, expiry, limitRow, passphrase, passHint, error, working },
+            Children = { nameBox, expiry, limitRow, passphrase, passHint, error },
         };
 
         var dialog = new ContentDialog
@@ -114,17 +137,17 @@ internal static class ShareDialog
                 if (double.IsNaN(opens.Value)) opens.Value = 10;
                 uses = (int)Math.Clamp(Math.Round(opens.Value), 1, 100);
             }
-            string? pass = string.IsNullOrEmpty(passphrase.Password) ? null : passphrase.Password;
+            string? pass = string.IsNullOrEmpty(passphrase.Text) ? null : passphrase.Text;
             long ms = Expiries[Math.Max(0, expiry.SelectedIndex)].Ms;
 
             error.IsOpen = false;
-            working.Visibility = Visibility.Visible;
+            d.Content = working;
             d.IsPrimaryButtonEnabled = false;
             foreach (var c in new Control[] { nameBox, expiry, limit, opens, passphrase }) c.IsEnabled = false;
             try
             {
                 var link = await shares.CreateAsync(files, folders, nameBox.Text.Trim(), ms, uses, pass);
-                d.Content = Done(link);
+                d.Content = Done(link, pass);
                 d.Title = "Link ready";
                 d.PrimaryButtonText = "";
                 d.CloseButtonText = "Done";
@@ -135,13 +158,13 @@ internal static class ShareDialog
                 error.Title = "Couldn't make the link";
                 error.Message = ex.Message;
                 error.IsOpen = true;
+                d.Content = form;
                 d.IsPrimaryButtonEnabled = true;
                 foreach (var c in new Control[] { nameBox, expiry, limit, passphrase }) c.IsEnabled = true;
                 opens.IsEnabled = limit.IsOn;
             }
             finally
             {
-                working.Visibility = Visibility.Collapsed;
                 deferral.Complete();
             }
         };
@@ -149,7 +172,7 @@ internal static class ShareDialog
     }
 
     /// <summary>The link, to select or copy, and what it lets people do.</summary>
-    private static StackPanel Done(ShareLink link)
+    private static StackPanel Done(ShareLink link, string? passphrase)
     {
         var url = new TextBox { Text = link.Url, IsReadOnly = true, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetName(url, "Share link");
@@ -176,12 +199,27 @@ internal static class ShareDialog
         panel.Children.Add(row);
         panel.Children.Add(Ui.Text($"{link.Detail} · {link.UsesText}", hint: true));
         if (link.Passphrase)
+        {
             panel.Children.Add(new TextBlock
             {
-                Text = "It asks for the passphrase. Send that separately from the link.",
+                Text = passphrase is null
+                    ? "It asks for a passphrase. Send that separately from the link."
+                    : $"It asks for the passphrase “{passphrase}”. Send that separately from the link.",
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = Ui.Secondary,
+                IsTextSelectionEnabled = true,
             });
+            if (passphrase is not null)
+            {
+                var copyPass = new Button { Content = "Copy passphrase" };
+                copyPass.Click += (_, _) =>
+                {
+                    CopyText(passphrase);
+                    copyPass.Content = "Copied";
+                };
+                panel.Children.Add(copyPass);
+            }
+        }
         panel.Children.Add(Ui.Text("You can copy or stop it later in Shared links.", hint: true));
         return panel;
     }

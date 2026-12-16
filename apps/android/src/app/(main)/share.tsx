@@ -1,13 +1,13 @@
 import * as Clipboard from 'expo-clipboard';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { Share, View } from 'react-native';
+import { ActivityIndicator, Share, View } from 'react-native';
 import { errorText, type ShareLinkInfo } from 'ursa-core';
 
 import { DEFAULT_EXPIRY_MS, EXPIRIES, MAX_USES, makeShare, shareGateway, shareTarget } from '@/core/shares';
 import { bytes, dateTime, plural } from '@/format';
 import { useTheme } from '@/theme';
-import { Button, Chip, Empty, Field, Group, IconButton, ListRow, Notice, Page, SectionHeader, Switch, Txt } from '@/ui/kit';
+import { Button, Chip, Empty, Field, Group, ListRow, Notice, Page, SectionHeader, Switch, Txt } from '@/ui/kit';
 
 /** Makes a share link for what was picked (`setShareTarget`): files anyone can open in a browser. */
 export default function ShareLink() {
@@ -20,7 +20,6 @@ export default function ShareLink() {
   const [limit, setLimit] = useState(false);
   const [uses, setUses] = useState('1');
   const [passphrase, setPassphrase] = useState('');
-  const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [made, setMade] = useState<ShareLinkInfo | null>(null);
@@ -74,13 +73,37 @@ export default function ShareLink() {
             <Button label="Share" kind="tonal" icon="share" onPress={() => Share.share({ message: made.url })} />
           </View>
         </View>
-        {made.passphrase ? <Notice text="Send the passphrase separately from the link." /> : null}
+        {made.passphrase ? (
+          <Notice
+            text={passphrase ? `It asks for the passphrase “${passphrase}”. Send that separately from the link.` : 'It asks for a passphrase. Send that separately from the link.'}
+            action={
+              passphrase ? (
+                <Button label="Copy passphrase" kind="text" icon="content-copy" onPress={() => Clipboard.setStringAsync(passphrase)} style={{ alignSelf: 'flex-start' }} />
+              ) : undefined
+            }
+          />
+        ) : null}
         <Txt color={c.onSurfaceVariant} style={{ marginVertical: 8 }}>
           Anyone with the link can open these files until it expires. You can stop it any time in Shared links.
         </Txt>
         <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
           <Button label="Shared links" kind="text" onPress={() => router.replace('/shares')} />
           <Button label="Done" onPress={() => router.back()} />
+        </View>
+      </Page>
+    );
+  }
+
+  // While the link is made: what is happening, so the screen never just sits there.
+  if (busy) {
+    return (
+      <Page>
+        <View style={{ alignItems: 'center', gap: 16, paddingVertical: 64, paddingHorizontal: 24 }}>
+          <ActivityIndicator size="large" color={c.primary} />
+          <Txt role="titleMedium">Creating the link…</Txt>
+          <Txt color={c.onSurfaceVariant} style={{ textAlign: 'center' }}>
+            Encrypting the file list, telling your home nodes, and registering it with the gateway. This takes a few seconds.
+          </Txt>
         </View>
       </Page>
     );
@@ -153,15 +176,17 @@ export default function ShareLink() {
             error={usesOk ? null : `From 1 to ${MAX_USES}.`}
           />
         ) : null}
+        {/* Plain text, kept out of autofill: a passphrase nobody typed makes a link that opens for no one. */}
         <Field
           label="Passphrase (optional)"
+          placeholder="None"
           value={passphrase}
           onChangeText={setPassphrase}
-          secureTextEntry={!show}
           autoCapitalize="none"
           autoCorrect={false}
-          supporting="Send the passphrase separately from the link."
-          trailing={<IconButton icon={show ? 'visibility-off' : 'visibility'} label={show ? 'Hide passphrase' : 'Show passphrase'} onPress={() => setShow(!show)} />}
+          autoComplete="off"
+          importantForAutofill="no"
+          supporting={passphrase ? 'The link will ask for this. Send it separately from the link.' : 'With one, the link asks for it before showing anything.'}
         />
         {error ? <Notice tone="error" text={error} /> : null}
         <Button label="Create link" icon="link" style={{ marginTop: 16 }} busy={busy} disabled={!usesOk || noGateway || gateway === undefined} onPress={create} />

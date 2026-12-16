@@ -53,7 +53,9 @@ struct ShareSheet: View {
     @ViewBuilder
     private var content: some View {
         if let link {
-            ShareResult(link: link) { dismiss() }
+            ShareResult(link: link, passphrase: passphrase) { dismiss() }
+        } else if working {
+            creating
         } else if hasGateway == false {
             noGateway
         } else if hasGateway == nil {
@@ -111,11 +113,32 @@ struct ShareSheet: View {
         }
     }
 
+    // A plain field, not a SecureField: password AutoFill fills secure fields, and a passphrase
+    // nobody typed makes a link that opens for no one. It is meant to be read and sent anyway.
     private var passphraseRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SecureField("Passphrase", text: $passphrase, prompt: Text("Optional"))
-            Text("Send the passphrase separately from the link.").font(.caption).foregroundStyle(.secondary)
+            TextField("Passphrase", text: $passphrase, prompt: Text("None"))
+                .autocorrectionDisabled()
+                .textContentType(nil)
+            Text(passphrase.isEmpty
+                ? "Optional. With one, the link asks for it before showing anything."
+                : "The link will ask for this. Send it separately from the link.")
+                .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    /// While the link is made: what is happening, so the sheet never just sits there.
+    private var creating: some View {
+        VStack(spacing: 12) {
+            ProgressView().controlSize(.large)
+            Text("Creating the link…").font(.headline)
+            Text("Encrypting the file list, telling your home nodes, and registering it with the gateway. This takes a few seconds.")
+                .font(.callout).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
     }
 
     private var footer: some View {
@@ -123,7 +146,6 @@ struct ShareSheet: View {
             if let problem { problemLabel(problem) }
             HStack {
                 Spacer()
-                if working { ProgressView().controlSize(.small) }
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Create Link", action: create)
                     .keyboardShortcut(.defaultAction)
@@ -179,6 +201,8 @@ struct ShareSheet: View {
 /// The link just made: to copy, or to hand to the system's share menu.
 struct ShareResult: View {
     var link: ShareLinkInfo
+    /// What was typed for it, if anything: shown so it can be sent (it is kept nowhere else).
+    var passphrase = ""
     var done: () -> Void
     @State private var copied = false
 
@@ -194,6 +218,16 @@ struct ShareResult: View {
                 .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator.opacity(0.6)))
             if link.passphrase {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                    if passphrase.isEmpty {
+                        Text("It asks for a passphrase.")
+                    } else {
+                        Text("Passphrase:")
+                        Text(passphrase).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Button("Copy") { Pasteboard.copy(passphrase) }.controlSize(.small)
+                    }
+                }
                 Hint("Send the passphrase separately from the link.")
             }
             buttons

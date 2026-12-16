@@ -372,11 +372,18 @@ const BY_EXT = {
   xml: 'application/xml', pdf: 'application/pdf', zip: 'application/zip',
 };
 
+// The stored type, unless it is missing, generic or one the browser can't show while the
+// extension names one it can (devices don't all store the same types).
 function mimeOf(file) {
-  if (file.mime && file.mime !== 'application/octet-stream') return file.mime;
   const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
-  return BY_EXT[ext] || 'application/octet-stream';
+  const byExt = BY_EXT[ext];
+  const stored = (file.mime || '').toLowerCase().split(';')[0].trim().replace('image/jpg', 'image/jpeg');
+  if (!stored || stored === 'application/octet-stream') return byExt || 'application/octet-stream';
+  if (byExt && !shows(stored) && shows(byExt) && stored.split('/')[0] === byExt.split('/')[0]) return byExt;
+  return stored;
 }
+
+const shows = (mime) => SHOWS_IMAGE.test(mime) || SHOWS_VIDEO.test(mime);
 
 // What the browser can show itself.
 const SHOWS_IMAGE = /^image\/(jpeg|png|gif|webp|avif|bmp|svg\+xml)$/;
@@ -389,7 +396,7 @@ function isPhoto(f) {
 function viewable(f) {
   return (
     f.size <= PREVIEW_LIMIT &&
-    (SHOWS_IMAGE.test(f.mime) || SHOWS_VIDEO.test(f.mime) || /^audio\//.test(f.mime) ||
+    (f.mime.startsWith('image/') || SHOWS_VIDEO.test(f.mime) || /^audio\//.test(f.mime) ||
       /^text\//.test(f.mime) || /^application\/(json|xml)$/.test(f.mime))
   );
 }
@@ -582,8 +589,8 @@ function loadTiles(items) {
           const img = el('img');
           img.alt = '';
           img.src = URL.createObjectURL(blob);
+          img.onload = () => t.el.querySelector('.glyph')?.remove();
           img.onerror = () => img.remove();
-          t.el.querySelector('.glyph')?.remove();
           t.el.prepend(img);
         })
         .catch(() => {})
@@ -768,16 +775,28 @@ function viewerFrame(f, label) {
   $('viewer-body').replaceChildren(spin);
 }
 
+// When the browser can't show a file after all: say so, and offer it instead.
+function cantShow(f) {
+  const box = el('div', 'cant');
+  box.append(el('p', '', "This browser can't show this file."));
+  const b = el('button', 'glass', 'Download it');
+  b.onclick = () => (viewing?.blob ? saveBlob(viewing.blob, f.name) : download(f, ui(f)));
+  box.append(b);
+  $('viewer-body').replaceChildren(box);
+}
+
 async function render(f, blob) {
   const url = URL.createObjectURL(blob);
   let node;
   if (f.mime.startsWith('image/')) {
     node = el('img');
     node.alt = f.name;
+    node.onerror = () => cantShow(f);
     node.src = url;
   } else if (f.mime.startsWith('video/') || f.mime.startsWith('audio/')) {
     node = el(f.mime.startsWith('video/') ? 'video' : 'audio');
     node.controls = true;
+    node.onerror = () => cantShow(f);
     node.autoplay = true;
     node.src = url;
   } else {
@@ -793,9 +812,10 @@ async function openViewer(i) {
   const mine = ++seq;
   viewerFrame(f, `${i + 1} of ${photos.length}`);
   $('viewer').dataset.index = i;
-  if (!SHOWS_IMAGE.test(f.mime) && !SHOWS_VIDEO.test(f.mime)) {
-    $('viewer-body').replaceChildren(el('p', '', "This browser can't show this one. Download it instead."));
+  // Any image is tried (Safari shows HEIC, for one); what the browser can't show offers a download.
+  if (!f.mime.startsWith('image/') && !SHOWS_VIDEO.test(f.mime)) {
     viewing = { url: '', blob: null, f };
+    cantShow(f);
     return;
   }
   try {
