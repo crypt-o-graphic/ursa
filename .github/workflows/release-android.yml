@@ -164,14 +164,16 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           echo "rustc=$(rustc -V | tr -cs 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
-      # The core bakes the default relay token in at build time (crates/ursa-proto/src/relays.rs), so
-      # a cached core is only good for the token it was built with. A short hash names it in the
-      # cache key without revealing it; pull requests from forks get no secret and build without.
+      # The core bakes the default relay token and share gateway in at build time
+      # (crates/ursa-proto/src/relays.rs, crates/ursa-client/src/shares.rs), so a cached core is
+      # only good for the pair it was built with. A short hash names them in the cache key without
+      # revealing the token; pull requests from forks get no secret and build without.
       - name: Relay token fingerprint
         id: token
         env:
           URSA_RELAY_TOKEN: ${{ secrets.URSA_RELAY_TOKEN }}
-        run: echo "fp=$(printf '%s' "$URSA_RELAY_TOKEN" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          URSA_DEFAULT_GATEWAY: ${{ vars.URSA_DEFAULT_GATEWAY }}
+        run: echo "fp=$(printf '%s|%s' "$URSA_RELAY_TOKEN" "$URSA_DEFAULT_GATEWAY" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
 
       # The built core: the library and its bindings, together (UniFFI aborts at load when the
       # two disagree, so neither is ever restored without the other). Keyed by everything the
@@ -207,6 +209,8 @@ jobs:
         if: steps.core.outputs.cache-hit != 'true'
         env:
           URSA_DEFAULT_RELAY_TOKEN: ${{ secrets.URSA_RELAY_TOKEN }}
+          # The share gateway new accounts use: the repository variable URSA_DEFAULT_GATEWAY.
+          URSA_DEFAULT_GATEWAY: ${{ vars.URSA_DEFAULT_GATEWAY }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           # shellcheck disable=SC2086

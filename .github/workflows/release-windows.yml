@@ -107,11 +107,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-${{ matrix.arch }}
-      # The default relay token is baked into the host (crates/ursa-proto/src/relays.rs). Cargo
-      # rebuilds when it changes; pull requests from forks get no secret and build without.
+      # The default relay token and share gateway are baked into the host
+      # (crates/ursa-proto/src/relays.rs, crates/ursa-client/src/shares.rs); the gateway is the
+      # repository variable URSA_DEFAULT_GATEWAY. Cargo rebuilds when either changes; pull requests
+      # from forks get no secret and build without the token.
       - name: Build ursa-host
         env:
           URSA_DEFAULT_RELAY_TOKEN: ${{ secrets.URSA_RELAY_TOKEN }}
+          URSA_DEFAULT_GATEWAY: ${{ vars.URSA_DEFAULT_GATEWAY }}
         run: cargo build --release --locked -p ursa-host
       - uses: actions/setup-dotnet@v4
         with:
