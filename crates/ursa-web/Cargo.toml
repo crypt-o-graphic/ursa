@@ -1,0 +1,25 @@
+[package]
+name = "ursa-web"
+description = "The web reader's core: opens share links in the browser (wasm)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ursa-core = { path = "../ursa-core" }
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+# Browser randomness for the core's crates: getrandom 0.3 (directly) and 0.2 (through RustCrypto's
+# aes-gcm). The 0.3 backend is also chosen by a cfg flag, in .cargo/config.toml.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+aes-gcm.workspace = true
