@@ -18,6 +18,8 @@ on:
       - crates/ursa-core/**
       - crates/ursa-proto/**
       - crates/ursa-telemetry/**
+      - crates/ursa-web/**
+      - web/**
       - Cargo.toml
       - Cargo.lock
       - .cargo/**

@@ -554,8 +554,18 @@ ends them. **Built (2026-12-11):** `ursa-client::shares` makes, lists and stops 
 in the account head as a `ShareRecord`, with the account's gateway in `share_gateway`), and the
 FFI, `ursa-host` and the CLI (`share`, `shares`, `unshare`, `gateway`) expose it. A link lasts at
 most 30 days (a grant's longest life), and each node may serve twice the bytes it holds of it.
-**Still to build:** the share screens in the apps, and the web reader (WebCrypto, BLAKE3 and Argon2id in wasm, service-worker streaming), which the
-gateway serves from `URSA_WEB_DIR`.
+The share screens in the apps followed. **Built (2026-12-16): the web reader.** `crates/ursa-web`
+is `ursa-core`'s share code compiled to wasm (in the browser its AES-256-GCM is RustCrypto's,
+since ring's C needs a wasm C toolchain; a test checks the two agree), and `web/` is the page:
+no framework, no third-party code, about 350 KB with the wasm. The gateway image builds it
+(`web/build.sh`) and serves it from `URSA_WEB_DIR`. The session key is a non-extractable WebCrypto
+Ed25519 key; the session (that key, its token and the sealed manifest) is kept in IndexedDB, so a
+reload doesn't spend another of the link's opens. A passphrase link is first opened without one:
+the gateway's refusal (one counted failure) is how the page knows to ask. Downloads go through a
+`Blob`, or straight to disk with the File System Access API above 512 MB and for "Download all";
+images, video, audio and text open in the page. **Still to come:** service-worker streaming, so
+very large files save without the File System Access API, and publishing the reader's hash with
+each release.
 
 ## Networking: what to keep, what to write
 
