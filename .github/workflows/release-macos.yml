@@ -101,11 +101,14 @@ jobs:
         with:
           shared-key: macos
           cache-on-failure: 'true'
-      # The default relay token is baked into the core (crates/ursa-proto/src/relays.rs). Pull
-      # requests from forks get no secret and build without.
+      # The default relay token and share gateway are baked into the core
+      # (crates/ursa-proto/src/relays.rs, crates/ursa-client/src/shares.rs); the gateway is the
+      # repository variable URSA_DEFAULT_GATEWAY. Pull requests from forks get no secret and build
+      # without the token.
       - name: Build Ursa.app
         env:
           URSA_DEFAULT_RELAY_TOKEN: ${{ secrets.URSA_RELAY_TOKEN }}
+          URSA_DEFAULT_GATEWAY: ${{ vars.URSA_DEFAULT_GATEWAY }}
         run: bash apps/macos/scripts/bundle.sh --version "$VERSION" "$ARCH"
       - name: Test
         working-directory: apps/macos
