@@ -311,6 +311,7 @@ struct FilesView: View {
         guard !rows.isEmpty else { return }
         sharing = ShareTarget(files: rows.compactMap { $0.file?.fileId }, folders: rows.compactMap { $0.folder?.id },
                               names: rows.map(\.name))
+        RunLoopKick.soon()
     }
 
     private func upload() {

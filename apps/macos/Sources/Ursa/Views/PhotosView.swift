@@ -240,6 +240,7 @@ struct PhotosView: View {
     private func share(_ items: [LibraryFile]) {
         guard !items.isEmpty else { return }
         sharing = ShareTarget(files: items.map(\.fileId), folders: [], names: items.map(\.name))
+        RunLoopKick.soon()
     }
 
     private func upload() {
