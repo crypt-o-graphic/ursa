@@ -5,60 +5,78 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="light dark">
   <title>Ursa</title>
   <link rel="icon" href="{{assets}}/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{{assets}}/reader.css">
   <script type="module" src="{{assets}}/reader.js"></script>
 </head>
 <body>
-  <header class="bar">
-    <img src="{{assets}}/icon.svg" alt="" width="22" height="22">
-    <span>Ursa</span>
+  <header class="toolbar">
+    <div class="brand">
+      <img src="{{assets}}/icon.svg" alt="" width="26" height="26">
+      <span>Ursa</span>
+    </div>
+    <div id="heading" class="heading" hidden>
+      <div id="share-name" class="heading-title"></div>
+      <div id="share-meta" class="heading-sub"></div>
+    </div>
+    <div class="tools">
+      <button id="download-all" class="prominent" hidden>Download All</button>
+    </div>
   </header>
 
   <main id="main">
-    <section id="status" class="card center">
+    <section id="status" class="panel center">
+      <img class="mark" src="{{assets}}/icon.svg" alt="" width="64" height="64">
       <div class="spinner" aria-hidden="true"></div>
-      <p id="status-text">Opening the link…</p>
-      <noscript><p>This page decrypts the files in your browser, so it needs JavaScript.</p></noscript>
+      <p id="status-text" class="lead">Opening the link…</p>
+      <noscript><p class="lead">This page decrypts the files in your browser, so it needs JavaScript.</p></noscript>
     </section>
 
-    <section id="unlock" class="card center" hidden>
+    <section id="unlock" class="panel sheet" hidden>
+      <img class="mark" src="{{assets}}/icon.svg" alt="" width="52" height="52">
       <h1>This link has a passphrase</h1>
-      <p class="muted">Whoever sent you the link should have given it to you separately.</p>
+      <p class="secondary">The person who sent it should have given you the passphrase separately.</p>
       <form id="unlock-form">
         <input id="passphrase" type="password" autocomplete="off" placeholder="Passphrase" required>
-        <button type="submit" class="primary">Open</button>
+        <button type="submit" class="prominent">Open</button>
       </form>
       <p id="unlock-error" class="error" hidden></p>
     </section>
 
-    <section id="share" hidden>
-      <div class="head">
-        <div>
-          <h1 id="share-name"></h1>
-          <p id="share-meta" class="muted"></p>
-        </div>
-        <button id="download-all" class="primary" hidden>Download all</button>
-      </div>
-      <ul id="files" class="files"></ul>
-      <p id="share-error" class="error" hidden></p>
-    </section>
+    <div id="share" hidden>
+      <section id="photos" hidden>
+        <h2 class="section">Photos</h2>
+        <div id="grid" class="grid"></div>
+      </section>
+      <section id="others" hidden>
+        <h2 id="others-title" class="section">Files</h2>
+        <ul id="files" class="files"></ul>
+      </section>
+      <p id="share-error" class="error banner" hidden></p>
+    </div>
   </main>
 
   <div id="viewer" class="viewer" hidden>
     <div class="viewer-bar">
-      <span id="viewer-name"></span>
-      <span class="viewer-actions">
-        <button id="viewer-save">Download</button>
-        <button id="viewer-close" aria-label="Close">Close</button>
-      </span>
+      <div class="viewer-title">
+        <span id="viewer-name"></span>
+        <span id="viewer-count" class="viewer-count"></span>
+      </div>
+      <div class="viewer-actions">
+        <button id="viewer-prev" class="glass" aria-label="Previous">‹</button>
+        <button id="viewer-next" class="glass" aria-label="Next">›</button>
+        <button id="viewer-save" class="glass">Download</button>
+        <button id="viewer-close" class="glass" aria-label="Close">Done</button>
+      </div>
     </div>
     <div id="viewer-body" class="viewer-body"></div>
   </div>
 
-  <footer class="foot muted">
-    Decrypted here, in your browser: the server only ever sees encrypted pieces.
+  <footer class="foot">
+    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 7V5a3.5 3.5 0 0 1 7 0v2M3.5 7h9a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+    End-to-end encrypted. The files are decrypted here, in your browser; the server only ever sees encrypted pieces.
   </footer>
 </body>
 </html>

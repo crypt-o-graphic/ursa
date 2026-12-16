@@ -13,6 +13,8 @@ const PARALLEL = 3; // chunk requests in flight per download
 const RETRIES = 4; // for a gateway that can't reach the files for a moment
 const BLOB_LIMIT = 512 * 1024 * 1024; // above this, save straight to disk where the browser can
 const PREVIEW_LIMIT = 64 * 1024 * 1024;
+const TILE_LIMIT = 12 * 1024 * 1024; // a photo with no thumbnail is fetched whole for its tile below this
+const CACHE_LIMIT = 256 * 1024 * 1024; // decrypted files kept for the viewer and downloads
 const THUMBS_PARALLEL = 4;
 
 const $ = (id) => document.getElementById(id);
@@ -255,7 +257,7 @@ async function openWith(link, keys) {
 }
 
 function status(text, spinning = true) {
-  for (const s of ['unlock', 'share']) $(s).hidden = true;
+  for (const s of ['unlock', 'share', 'heading', 'download-all']) $(s).hidden = true;
   $('status').hidden = false;
   $('status-text').textContent = text;
   $('status').querySelector('.spinner').hidden = !spinning;
@@ -356,18 +358,14 @@ async function start() {
   }
 }
 
+
 // ------------------------------------------------------------------------------------------------
-// Showing the files
+// What files are
 
-function kind(file) {
-  const ext = file.name.includes('.') ? file.name.split('.').pop().slice(0, 4) : '';
-  return ext || 'file';
-}
-
-// What a file is, from its stored type or else its extension (some devices store none).
+// From the stored type, or else the extension (some devices store none).
 const BY_EXT = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
-  avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml', heic: 'image/heic',
+  avif: 'image/avif', bmp: 'image/bmp', svg: 'image/svg+xml', heic: 'image/heic', heif: 'image/heif',
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
   mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac',
   txt: 'text/plain', md: 'text/plain', csv: 'text/csv', log: 'text/plain', json: 'application/json',
@@ -380,16 +378,84 @@ function mimeOf(file) {
   return BY_EXT[ext] || 'application/octet-stream';
 }
 
-function viewable(file) {
+// What the browser can show itself.
+const SHOWS_IMAGE = /^image\/(jpeg|png|gif|webp|avif|bmp|svg\+xml)$/;
+const SHOWS_VIDEO = /^video\/(mp4|webm|quicktime)$/;
+
+function isPhoto(f) {
+  return SHOWS_IMAGE.test(f.mime) || SHOWS_VIDEO.test(f.mime) || (/^(image|video)\//.test(f.mime) && f.thumb);
+}
+
+function viewable(f) {
   return (
-    file.size <= PREVIEW_LIMIT &&
-    (/^image\/(jpeg|png|gif|webp|avif|bmp|svg\+xml)$/.test(file.mime) ||
-      /^video\/(mp4|webm|quicktime)$/.test(file.mime) ||
-      /^audio\//.test(file.mime) ||
-      /^text\//.test(file.mime) ||
-      /^application\/(json|xml)$/.test(file.mime))
+    f.size <= PREVIEW_LIMIT &&
+    (SHOWS_IMAGE.test(f.mime) || SHOWS_VIDEO.test(f.mime) || /^audio\//.test(f.mime) ||
+      /^text\//.test(f.mime) || /^application\/(json|xml)$/.test(f.mime))
   );
 }
+
+function kindName(f) {
+  if (f.mime.startsWith('image/')) return 'Image';
+  if (f.mime.startsWith('video/')) return 'Video';
+  if (f.mime.startsWith('audio/')) return 'Audio';
+  if (f.mime === 'application/pdf') return 'PDF document';
+  if (f.mime.startsWith('text/') || f.mime === 'application/json') return 'Text';
+  if (/zip|tar|gzip|7z|rar/.test(f.mime)) return 'Archive';
+  const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase() : '';
+  return ext ? `${ext} file` : 'File';
+}
+
+// Line icons in the app's SF Symbols style, on a 20-unit grid.
+const ICONS = {
+  doc: 'M5.5 2.5h6l4 4v10a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM11.5 2.5v4h4M7.5 10.5h5M7.5 13.5h5',
+  photo: 'M3.5 4.5h13a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM2.5 13l4-4 3.5 3.5 2.5-2.5 5 4.5M13 7.8a.8.8 0 1 0 0 .01',
+  film: 'M3.5 4.5h13a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM8.5 7.5v5l4-2.5z',
+  music: 'M7.5 14.5v-10l9-2v10M7.5 14.5a2 2 0 1 1-2-2 2 2 0 0 1 2 2zM16.5 12.5a2 2 0 1 1-2-2 2 2 0 0 1 2 2z',
+  archive: 'M3.5 4.5h13v3h-13zM4.5 7.5v8a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-8M8.5 10.5h3',
+  folder: 'M2.5 5.5a1 1 0 0 1 1-1h4l1.5 2h7.5a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1z',
+  download: 'M10 3v10M6 9l4 4 4-4M4 16.5h12',
+  eye: 'M1.8 10s3-5.5 8.2-5.5 8.2 5.5 8.2 5.5-3 5.5-8.2 5.5S1.8 10 1.8 10zM10 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  play: 'M6 4l10 6-10 6z',
+};
+
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', ICONS[name]);
+  if (name === 'play') {
+    path.setAttribute('fill', 'currentColor');
+  } else {
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.5');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+  }
+  svg.append(path);
+  return svg;
+}
+
+function iconFor(f) {
+  if (f.mime.startsWith('image/')) return 'photo';
+  if (f.mime.startsWith('video/')) return 'film';
+  if (f.mime.startsWith('audio/')) return 'music';
+  if (/zip|tar|gzip|7z|rar/.test(f.mime)) return 'archive';
+  return 'doc';
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Showing the share
+
+let photos = [];
 
 function show(m, ends) {
   manifest = m;
@@ -409,98 +475,200 @@ function show(m, ends) {
   $('status').hidden = true;
   $('unlock').hidden = true;
   $('share').hidden = false;
+  $('heading').hidden = false;
   $('share-name').textContent = m.name;
   const total = m.files.reduce((a, f) => a + f.size, 0);
-  const count = m.files.length === 1 ? '1 file' : `${m.files.length} files`;
-  $('share-meta').textContent = `${count} · ${size(total)} · available until ${day(ends)}`;
+  const count = m.files.length === 1 ? '1 item' : `${m.files.length} items`;
+  $('share-meta').textContent = `${count} · ${size(total)} · until ${day(ends)}`;
 
+  const byPlace = (a, b) => a.shown.localeCompare(b.shown) || a.name.localeCompare(b.name);
+  photos = m.files.filter(isPhoto).sort(byPlace);
+  const others = m.files.filter((f) => !isPhoto(f)).sort(byPlace);
+
+  // Photos: a grid, as in the app.
+  const grid = $('grid');
+  grid.replaceChildren();
+  grid.classList.toggle('few', photos.length < 4);
+  const thumbs = [];
+  photos.forEach((f, i) => grid.append(tile(f, i, thumbs)));
+  $('photos').hidden = photos.length === 0;
+
+  // Everything else: a list, grouped by folder.
   const list = $('files');
   list.replaceChildren();
-  const files = [...m.files].sort((a, b) => a.shown.localeCompare(b.shown) || a.name.localeCompare(b.name));
   let dir = null;
-  const thumbs = [];
-  for (const f of files) {
+  for (const f of others) {
     if (m.files.length > 1 && f.shown !== dir) {
       dir = f.shown;
       if (dir) {
-        const li = document.createElement('li');
-        li.className = 'dir';
-        li.textContent = dir;
+        const li = el('li', 'folder');
+        li.append(icon('folder'), el('span', '', dir));
         list.append(li);
       }
     }
-    list.append(row(f, thumbs));
+    list.append(row(f));
   }
+  $('others').hidden = others.length === 0;
+  $('others-title').hidden = photos.length === 0;
 
   const all = $('download-all');
-  all.hidden = m.files.length < 2;
-  all.onclick = () => downloadAll(all);
-  loadThumbs(thumbs);
+  all.hidden = false;
+  all.textContent = m.files.length > 1 ? 'Download All' : 'Download';
+  all.onclick = () => (m.files.length > 1 ? downloadAll(all) : download(m.files[0], ui(m.files[0])));
+  loadTiles(thumbs);
 }
 
-function row(f, thumbs) {
-  const li = document.createElement('li');
-  li.className = 'file';
-  const thumb = document.createElement('div');
-  thumb.className = 'thumb';
-  thumb.textContent = kind(f);
-  if (f.thumb) thumbs.push({ f, el: thumb });
+function tile(f, i, thumbs) {
+  const b = el('button', 'tile');
+  b.title = f.name;
+  b.setAttribute('aria-label', f.name);
+  const glyph = el('div', 'glyph');
+  glyph.append(icon(f.mime.startsWith('video/') ? 'film' : 'photo'));
+  b.append(glyph);
+  if (f.mime.startsWith('video/')) {
+    const badge = el('span', 'badge');
+    badge.append(icon('play'), document.createTextNode(size(f.size)));
+    b.append(badge);
+  }
+  b.onclick = () => openViewer(i);
+  if (f.thumb || (SHOWS_IMAGE.test(f.mime) && f.size <= TILE_LIMIT)) thumbs.push({ f, el: b });
+  return b;
+}
 
-  const info = document.createElement('div');
-  info.className = 'info';
-  const name = document.createElement('div');
-  name.className = 'name';
-  name.textContent = f.name;
+function row(f) {
+  const li = el('li', 'row');
+  const kind = el('div', 'kind');
+  kind.append(icon(iconFor(f)));
+  const info = el('div', 'info');
+  const name = el('div', 'name', f.name);
   name.title = f.name;
-  const sub = document.createElement('div');
-  sub.className = 'sub';
-  sub.textContent = size(f.size);
-  const bar = document.createElement('div');
-  bar.className = 'progress';
+  const sub = el('div', 'sub', `${size(f.size)} · ${kindName(f)}`);
+  const bar = el('div', 'progress');
   bar.hidden = true;
-  bar.append(document.createElement('div'));
+  bar.append(el('div'));
   info.append(name, sub, bar);
 
-  const actions = document.createElement('div');
-  actions.className = 'actions';
+  const actions = el('div', 'actions');
   if (viewable(f)) {
-    const view = document.createElement('button');
-    view.textContent = 'View';
+    const view = el('button', 'icon');
+    view.title = 'View';
+    view.setAttribute('aria-label', `View ${f.name}`);
+    view.append(icon('eye'));
     view.onclick = () => preview(f, view);
     actions.append(view);
   }
-  const save = document.createElement('button');
-  save.textContent = 'Download';
-  save.onclick = () => download(f, { button: save, bar, sub });
+  const save = el('button', 'icon');
+  save.title = 'Download';
+  save.setAttribute('aria-label', `Download ${f.name}`);
+  save.append(icon('download'));
+  save.onclick = () => download(f, ui(f));
   actions.append(save);
-  f.ui = { button: save, bar, sub };
+  f.row = { button: save, bar, sub, label: `${size(f.size)} · ${kindName(f)}` };
 
-  li.append(thumb, info, actions);
+  li.append(kind, info, actions);
   return li;
 }
 
-async function loadThumbs(items) {
-  const queue = [...items];
-  const work = async () => {
-    for (let t = queue.shift(); t; t = queue.shift()) {
-      try {
-        const bytes = await chunk(t.f.thumbAt, t.f.thumb);
-        const img = document.createElement('img');
-        img.alt = '';
-        img.src = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
-        t.el.replaceChildren(img);
-      } catch {
-        // the type label stays
-      }
+// Tiles fill in as they scroll into view: the thumbnail, or a small photo itself.
+function loadTiles(items) {
+  const queue = [];
+  let running = 0;
+  const pump = () => {
+    while (running < THUMBS_PARALLEL && queue.length) {
+      const t = queue.shift();
+      running++;
+      (t.f.thumb ? chunk(t.f.thumbAt, t.f.thumb).then((b) => new Blob([b], { type: 'image/jpeg' })) : blobOf(t.f))
+        .then((blob) => {
+          const img = el('img');
+          img.alt = '';
+          img.src = URL.createObjectURL(blob);
+          img.onerror = () => img.remove();
+          t.el.querySelector('.glyph')?.remove();
+          t.el.prepend(img);
+        })
+        .catch(() => {})
+        .finally(() => {
+          running--;
+          pump();
+        });
     }
   };
-  await Promise.all(Array.from({ length: THUMBS_PARALLEL }, work));
+  const seen = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        seen.unobserve(e.target);
+        queue.push(items.find((t) => t.el === e.target));
+      }
+      pump();
+    },
+    { rootMargin: '400px' },
+  );
+  for (const t of items) seen.observe(t.el);
 }
 
 function fail(e) {
-  const el = $('share-error');
-  el.hidden = false;
-  el.textContent = explain(e);
+  const p = $('share-error');
+  p.hidden = false;
+  p.textContent = explain(e);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fetching whole files
+
+const cache = new Map(); // file → decrypted Blob
+let cached = 0;
+
+// Progress for one file: its row in the list, or the toolbar for a photo.
+function ui(f) {
+  if (f.row) {
+    const r = f.row;
+    return {
+      button: r.button,
+      start() {
+        r.button.disabled = true;
+        r.bar.hidden = false;
+        r.bar.firstChild.style.width = '0%';
+      },
+      step(done) {
+        r.bar.firstChild.style.width = `${f.size ? Math.round((done / f.size) * 100) : 100}%`;
+        r.sub.textContent = `${size(done)} of ${size(f.size)}`;
+      },
+      end(ok) {
+        r.button.disabled = false;
+        r.bar.hidden = true;
+        r.sub.textContent = ok ? `${r.label} · Downloaded` : r.label;
+      },
+    };
+  }
+  const meta = $('share-meta');
+  const before = meta.textContent;
+  return {
+    start() {},
+    step(done) {
+      meta.textContent = `${f.name}: ${size(done)} of ${size(f.size)}`;
+    },
+    end() {
+      meta.textContent = before;
+    },
+  };
+}
+
+async function blobOf(f, progress) {
+  if (cache.has(f)) return cache.get(f);
+  const parts = [];
+  let done = 0;
+  await eachChunk(f, async (bytes) => {
+    parts.push(bytes);
+    done += bytes.length;
+    progress?.(done);
+  });
+  const blob = new Blob(parts, { type: f.mime });
+  if (cached + f.size <= CACHE_LIMIT) {
+    cache.set(f, blob);
+    cached += f.size;
+  }
+  return blob;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -516,48 +684,39 @@ function saveBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 
-// Fetches a file into a sink, showing progress on its row.
-async function fetchInto(f, ui, sink) {
-  let done = 0;
-  ui.bar.hidden = false;
-  const fill = ui.bar.firstChild;
-  fill.style.width = '0%';
-  await eachChunk(f, async (bytes) => {
-    await sink(bytes);
-    done += bytes.length;
-    fill.style.width = `${f.size ? Math.round((done / f.size) * 100) : 100}%`;
-    ui.sub.textContent = `${size(done)} of ${size(f.size)}`;
-  });
-}
-
-async function download(f, ui, dirHandle) {
-  ui.button.disabled = true;
+async function download(f, u, dirHandle) {
   $('share-error').hidden = true;
   let writable = null;
   try {
     if (dirHandle) {
       writable = await (await fileIn(dirHandle, f)).createWritable();
-    } else if (f.size > BLOB_LIMIT && window.showSaveFilePicker) {
+    } else if (f.size > BLOB_LIMIT && !cache.has(f) && window.showSaveFilePicker) {
       try {
         writable = await (await window.showSaveFilePicker({ suggestedName: f.name })).createWritable();
       } catch (e) {
         if (e.name === 'AbortError') return false;
       }
     }
-    const parts = [];
-    await fetchInto(f, ui, async (bytes) => (writable ? writable.write(bytes) : parts.push(bytes)));
+    u.start();
+    if (writable && cache.has(f)) {
+      await writable.write(cache.get(f));
+    } else if (writable) {
+      let done = 0;
+      await eachChunk(f, async (bytes) => {
+        await writable.write(bytes);
+        done += bytes.length;
+        u.step(done);
+      });
+    }
     if (writable) await writable.close();
-    else saveBlob(new Blob(parts, { type: f.mime || 'application/octet-stream' }), f.name);
-    ui.sub.textContent = `${size(f.size)} · downloaded`;
+    else saveBlob(await blobOf(f, (d) => u.step(d)), f.name);
+    u.end(true);
     return true;
   } catch (e) {
     if (writable) await writable.abort().catch(() => {});
-    ui.sub.textContent = size(f.size);
+    u.end(false);
     fail(e);
     return false;
-  } finally {
-    ui.button.disabled = false;
-    ui.bar.hidden = true;
   }
 }
 
@@ -579,67 +738,122 @@ async function downloadAll(button) {
     }
   }
   button.disabled = true;
+  const label = button.textContent;
   try {
-    for (const f of manifest.files) {
-      if (!(await download(f, f.ui, root))) break;
+    const files = manifest.files;
+    for (let i = 0; i < files.length; i++) {
+      button.textContent = `${i + 1} of ${files.length}…`;
+      if (!(await download(files[i], ui(files[i]), root))) break;
     }
   } finally {
     button.disabled = false;
+    button.textContent = label;
   }
 }
 
 // ------------------------------------------------------------------------------------------------
-// Viewing
+// Viewing: photos with ← and → between them, and any other file that the browser can show
 
 let viewing = null;
+let seq = 0; // so a slow fetch can't replace what was opened after it
+
+function viewerFrame(f, label) {
+  $('viewer').hidden = false;
+  $('viewer-name').textContent = f.name;
+  $('viewer-count').textContent = label || '';
+  const nav = label !== undefined && photos.length > 1;
+  $('viewer-prev').hidden = !nav;
+  $('viewer-next').hidden = !nav;
+  const spin = el('div', 'spinner');
+  $('viewer-body').replaceChildren(spin);
+}
+
+async function render(f, blob) {
+  const url = URL.createObjectURL(blob);
+  let node;
+  if (f.mime.startsWith('image/')) {
+    node = el('img');
+    node.alt = f.name;
+    node.src = url;
+  } else if (f.mime.startsWith('video/') || f.mime.startsWith('audio/')) {
+    node = el(f.mime.startsWith('video/') ? 'video' : 'audio');
+    node.controls = true;
+    node.autoplay = true;
+    node.src = url;
+  } else {
+    node = el('pre', '', await blob.text());
+  }
+  if (viewing) URL.revokeObjectURL(viewing.url);
+  viewing = { url, blob, f };
+  $('viewer-body').replaceChildren(node);
+}
+
+async function openViewer(i) {
+  const f = photos[i];
+  const mine = ++seq;
+  viewerFrame(f, `${i + 1} of ${photos.length}`);
+  $('viewer').dataset.index = i;
+  if (!SHOWS_IMAGE.test(f.mime) && !SHOWS_VIDEO.test(f.mime)) {
+    $('viewer-body').replaceChildren(el('p', '', "This browser can't show this one. Download it instead."));
+    viewing = { url: '', blob: null, f };
+    return;
+  }
+  try {
+    const blob = await blobOf(f);
+    if (mine === seq) await render(f, blob);
+  } catch (e) {
+    if (mine === seq) $('viewer-body').replaceChildren(el('p', '', explain(e)));
+  }
+}
 
 async function preview(f, button) {
   button.disabled = true;
   $('share-error').hidden = true;
-  const parts = [];
+  const mine = ++seq;
+  delete $('viewer').dataset.index;
+  viewerFrame(f);
+  const u = ui(f);
+  u.start();
   try {
-    await fetchInto(f, f.ui, async (bytes) => parts.push(bytes));
+    const blob = await blobOf(f, (d) => u.step(d));
+    if (mine === seq) await render(f, blob);
   } catch (e) {
+    closeViewer();
     fail(e);
-    return;
   } finally {
+    u.end(false);
     button.disabled = false;
-    f.ui.bar.hidden = true;
-    f.ui.sub.textContent = size(f.size);
   }
-  const blob = new Blob(parts, { type: f.mime });
-  const url = URL.createObjectURL(blob);
-  let el;
-  if (f.mime.startsWith('image/')) {
-    el = document.createElement('img');
-    el.alt = f.name;
-    el.src = url;
-  } else if (f.mime.startsWith('video/') || f.mime.startsWith('audio/')) {
-    el = document.createElement(f.mime.startsWith('video/') ? 'video' : 'audio');
-    el.controls = true;
-    el.autoplay = true;
-    el.src = url;
-  } else {
-    el = document.createElement('pre');
-    el.textContent = await blob.text();
-  }
-  viewing = { url, blob, f };
-  $('viewer-name').textContent = f.name;
-  $('viewer-body').replaceChildren(el);
-  $('viewer').hidden = false;
+}
+
+function step(by) {
+  const at = $('viewer').dataset.index;
+  if ($('viewer').hidden || at === undefined || photos.length < 2) return;
+  openViewer((Number(at) + by + photos.length) % photos.length);
 }
 
 function closeViewer() {
-  if (!viewing) return;
+  seq++;
   $('viewer').hidden = true;
   $('viewer-body').replaceChildren();
-  URL.revokeObjectURL(viewing.url);
+  if (viewing?.url) URL.revokeObjectURL(viewing.url);
   viewing = null;
 }
 
 $('viewer-close').onclick = closeViewer;
-$('viewer-save').onclick = () => viewing && saveBlob(viewing.blob, viewing.f.name);
-document.addEventListener('keydown', (e) => e.key === 'Escape' && closeViewer());
+$('viewer-prev').onclick = () => step(-1);
+$('viewer-next').onclick = () => step(1);
+$('viewer-save').onclick = () => {
+  if (!viewing) return;
+  if (viewing.blob) saveBlob(viewing.blob, viewing.f.name);
+  else download(viewing.f, ui(viewing.f));
+};
+document.addEventListener('keydown', (e) => {
+  if ($('viewer').hidden) return;
+  if (e.key === 'Escape') closeViewer();
+  else if (e.key === 'ArrowLeft') step(-1);
+  else if (e.key === 'ArrowRight') step(1);
+});
 window.addEventListener('hashchange', () => location.reload());
 
 start().catch((e) => {
