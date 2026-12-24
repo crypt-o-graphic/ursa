@@ -33,8 +33,14 @@ a push to main with a `feat`/`fix` touching the app or the core releases `androi
   selectors, so an upload's progress re-renders the strip that shows it and nothing else.
   `session.ts` starts the core with the stored root and decides the phase (onboarding, offline,
   ready), retrying quietly while the nodes are out of reach; `library.ts` holds the file list and
-  batches (delete, save); `uploads.ts` the upload queue and camera-roll backup; `lifecycle.ts`
+  batches (delete, save); `uploads.ts` the upload queue and camera-roll backup; `camera-roll.ts` reads the
+  phone's own photos for it; `lifecycle.ts`
   ties them together and to the app coming back on screen.
+- Long work (uploads, deletes, saves, a protection switch, a repair) goes on with the app off
+  screen: `running.ts` tracks it, and `WorkService.kt` is a foreground service that keeps the
+  process (and so the JavaScript) running and shows the progress. JavaScript timers stop off
+  screen, so nothing such work depends on may use `setTimeout`; wait with `Ursa.waitForNetwork`.
+  The upload queue is also on disk, and picks up where it was if Android ends the process anyway.
 - `src/app/_layout.tsx`: one screen per phase, behind `Stack.Protected` guards. `starting` is the
   only unguarded screen, so a phase change always falls back to it and it forwards to the phase's
   start (before, the fallback could be the QR scanner).

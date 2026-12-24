@@ -2,7 +2,7 @@ import { View } from 'react-native';
 
 import { pickAndUpload, pickFiles } from '@/core/pick';
 import { setPrefs, useSession } from '@/core/session';
-import { backupNow, useUploads } from '@/core/uploads';
+import { backupNow, retryFailed, useUploads } from '@/core/uploads';
 import { useTheme } from '@/theme';
 import { Button, Divider, Group, ListRow, Notice, Page, Progress, SectionHeader, Switch, Txt } from '@/ui/kit';
 
@@ -34,7 +34,11 @@ export default function Backup() {
       </View>
       {uploads.lastError ? (
         <View style={{ paddingHorizontal: 16 }}>
-          <Notice tone="error" text={uploads.lastError} />
+          <Notice
+            tone="error"
+            text={uploads.lastError}
+            action={uploads.failed > 0 && !cur ? <Button label="Try again" kind="text" onPress={retryFailed} style={{ alignSelf: 'flex-start' }} /> : undefined}
+          />
         </View>
       ) : null}
 
@@ -43,7 +47,7 @@ export default function Backup() {
         <ListRow
           icon="photo-camera"
           title="Back up this phone’s photos"
-          subtitle="New photos go up whenever Ursa is open"
+          subtitle="Starts when you open Ursa, and keeps going after you leave"
           trailing={<Switch value={prefs.backup} onChange={(v) => setPrefs({ backup: v })} />}
         />
         <Divider inset={56} />

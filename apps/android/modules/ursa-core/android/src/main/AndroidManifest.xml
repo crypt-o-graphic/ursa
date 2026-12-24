@@ -1,5 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Work that goes on with the app off screen (WorkService). -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <application>
+    <service
+      android:name=".WorkService"
+      android:exported="false"
+      android:foregroundServiceType="dataSync" />
     <!-- Hands downloaded files to other apps ("Open with"), from the cache only. -->
     <provider
       android:name="androidx.core.content.FileProvider"

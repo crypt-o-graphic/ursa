@@ -4,6 +4,7 @@ import { Alert, RefreshControl, ScrollView, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { errorText, type PoolNode, type RepairReport, Ursa, withProgress } from 'ursa-core';
 
+import { askToNotify, asWork } from '@/core/running';
 import { refreshStatus } from '@/core/session';
 import { bytes, shortId } from '@/format';
 import { useTheme } from '@/theme';
@@ -45,9 +46,15 @@ export default function Nodes() {
     setRepairing(0);
     setReport(null);
     try {
-      const r = await withProgress(
-        (task) => Ursa.repair(task),
-        (done, total) => setRepairing(total > 0 ? done / total : 0),
+      askToNotify();
+      const r = await asWork('Repairing your files', (progress) =>
+        withProgress(
+          (task) => Ursa.repair(task),
+          (done, total) => {
+            progress(done, total);
+            setRepairing(total > 0 ? done / total : 0);
+          },
+        ),
       );
       setReport(r);
     } catch (e) {

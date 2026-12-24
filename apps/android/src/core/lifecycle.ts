@@ -1,11 +1,12 @@
 import { AppState } from 'react-native';
 
 import { libraryOpened, resetLibrary, syncIfStale } from './library';
+import { keepWorking } from './running';
 import { session, start } from './session';
 import { watch } from './state';
 import { resumeStorage } from './storage';
 import { forgetThumbs } from './thumbs';
-import { backupNow, commitUploads, resetUploads } from './uploads';
+import { backupNow, commitUploads, resetUploads, restoreQueue } from './uploads';
 
 /**
  * While the app is on screen, re-read the account from its nodes this often, so a change made on
@@ -31,7 +32,9 @@ export function boot() {
     (phase, prev) => {
       if (phase === 'ready' && prev !== 'ready') {
         libraryOpened();
-        if (session.get().prefs.backup) backupNow();
+        restoreQueue().then(() => {
+          if (session.get().prefs.backup && session.get().phase === 'ready') backupNow();
+        });
         resumeStorage();
       }
       if (phase === 'welcome') {
@@ -57,6 +60,7 @@ export function boot() {
       return;
     }
     if (state !== 'active') return;
+    keepWorking();
     const { phase, prefs } = session.get();
     if (phase === 'offline') start();
     if (phase === 'ready') {
