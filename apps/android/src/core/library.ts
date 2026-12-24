@@ -1,8 +1,9 @@
 import { type Edit, errorText, type FolderEntry, type LibraryItem, Ursa } from 'ursa-core';
 
-import { saveFile } from './files';
+import { saveOne } from './files';
+import { askToNotify, asWork, workEnded, working } from './running';
 import { syncAccount } from './session';
-import { createStore, useStore } from './state';
+import { createStore, useStore, watch } from './state';
 import { log } from './telemetry';
 
 /** A batch the person started on several files at once (delete, save). */
@@ -32,6 +33,16 @@ export const library = createStore<LibraryState>(EMPTY);
 export function useLibrary<U>(select: (s: LibraryState) => U): U {
   return useStore(library, select);
 }
+
+// A batch goes on with the app off screen, with its progress in a notification.
+watch(
+  library,
+  (s) => s.bulk,
+  (bulk) => {
+    if (bulk) working('bulk', bulk.label, bulk.done + bulk.failed, bulk.total > 1 ? bulk.total : 0);
+    else workEnded('bulk');
+  },
+);
 
 const newestFirst = (a: LibraryItem, b: LibraryItem) => b.createdMs - a.createdMs || (a.fileId < b.fileId ? -1 : 1);
 
@@ -159,6 +170,7 @@ const DELETE_CHUNK = 250;
 export async function removeMany(items: LibraryItem[]) {
   if (library.get().bulk) throw new Error('Another batch is still running.');
   const total = items.length;
+  askToNotify();
   library.set({ bulk: { label: total === 1 ? 'Deleting' : `Deleting ${total} items`, done: 0, failed: 0, total }, bulkError: null });
   let failed = 0;
   let error: string | null = null;
@@ -182,13 +194,14 @@ export async function removeMany(items: LibraryItem[]) {
 }
 
 export async function remove(item: LibraryItem) {
-  await Ursa.delete(item.fileId);
+  await asWork('Deleting', () => Ursa.delete(item.fileId));
   library.set((s) => ({ items: s.items.filter((i) => i.fileId !== item.fileId) }));
 }
 
 /** Downloads files into the phone's gallery (photos, videos) or Downloads (everything else). */
 export async function saveMany(items: LibraryItem[]): Promise<number> {
-  const done = await batch(items.length === 1 ? 'Saving to this phone' : `Saving ${items.length} items to this phone`, items, 2, (item) => saveFile(item));
+  askToNotify();
+  const done = await batch(items.length === 1 ? 'Saving to this phone' : `Saving ${items.length} items to this phone`, items, 2, (item) => saveOne(item));
   return done.length;
 }
 
@@ -200,7 +213,7 @@ export function clearBulkError() {
 export async function editTree(edits: Edit[]): Promise<void> {
   if (edits.length === 0) return;
   try {
-    await Ursa.edit(JSON.stringify(edits));
+    await asWork('Updating your library', () => Ursa.edit(JSON.stringify(edits)));
   } finally {
     await loadLibrary({ fromNodes: false });
   }

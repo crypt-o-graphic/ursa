@@ -1,5 +1,6 @@
 import { errorText, Ursa, withProgress } from 'ursa-core';
 
+import { askToNotify, asWork } from './running';
 import { createStore, useStore, watch } from './state';
 
 /**
@@ -159,9 +160,14 @@ async function recodeInBackground(quiet = false) {
   if (switchStore.get().switching) return;
   switchStore.set({ switching: true, progress: null, error: null });
   try {
-    const r = await withProgress(
-      (task) => Ursa.recode(task),
-      (done, total) => switchStore.set({ progress: total > 0 ? done / total : null }),
+    const r = await asWork('Switching protection', (progress) =>
+      withProgress(
+        (task) => Ursa.recode(task),
+        (done, total) => {
+          progress(done, total);
+          switchStore.set({ progress: total > 0 ? done / total : null });
+        },
+      ),
     );
     if (r.failures.length && !quiet) switchStore.set({ error: `${r.failures.length} file(s) could not be moved. Switch again when every node is up.` });
   } catch (e) {
@@ -175,6 +181,7 @@ async function recodeInBackground(quiet = false) {
 export async function startSwitch(k: number, n: number) {
   if (switchStore.get().switching) return;
   await Ursa.setProtection(k, n);
+  askToNotify();
   void recodeInBackground();
 }
 

@@ -2,6 +2,7 @@ package com.unrealjune.ursa.core
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -12,6 +13,7 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import uniffi.ursa_ffi.AccountKeys
 import uniffi.ursa_ffi.JoinListener
@@ -82,6 +84,7 @@ class UrsaCoreModule : Module() {
   private fun progress(task: String) =
     object : ProgressListener {
       override fun onProgress(done: ULong, total: ULong) {
+        WorkService.moved()
         sendEvent("onProgress", mapOf("task" to task, "done" to done.toDouble(), "total" to total.toDouble()))
       }
     }
@@ -206,6 +209,44 @@ class UrsaCoreModule : Module() {
 
     /** Writes every staged upload into the library in one change; resolves with how many. */
     AsyncFunction("commitUploads") Coroutine { -> call { core.commitUploads().toInt() } }
+
+    /** Long work is running: keep going with the app off screen, and say so in a notification. */
+    Function("workRunning") { title: String, done: Int, total: Int, upload: Boolean ->
+      WorkService.show(context, title, done, total, upload)
+    }
+
+    Function("workStopped") { WorkService.stop(context) }
+
+    /**
+     * Resolves after `ms`, once there is a network. For waiting between tries: JavaScript timers
+     * do not run while the app is off screen.
+     */
+    AsyncFunction("waitForNetwork") Coroutine { ms: Double ->
+      delay(ms.toLong())
+      WorkService.awaitNetwork(context)
+    }
+
+    /**
+     * Keeps read access to picked documents. Without this it ends with the activity that picked
+     * them, so swiping the app away would fail the rest of the queue.
+     */
+    Function("keepAccess") { uris: List<String> ->
+      for (uri in uris) {
+        try {
+          context.contentResolver.takePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+          // The provider does not offer it: readable for as long as the activity lives.
+        }
+      }
+    }
+
+    Function("releaseAccess") { uri: String ->
+      try {
+        context.contentResolver.releasePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      } catch (_: SecurityException) {
+        // It was never kept.
+      }
+    }
 
     /** Downloads into the cache (once) and returns the file's URI, for viewing or sharing. */
     AsyncFunction("download") Coroutine { fileId: String, name: String, task: String ->
