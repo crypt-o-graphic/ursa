@@ -115,6 +115,9 @@ ursa unshare <id>
 ```
 
 Builds made with `URSA_DEFAULT_GATEWAY` set use that gateway until an account picks another.
+Release builds take it from the `URSA_DEFAULT_GATEWAY` repository variable (Settings → Secrets
+and variables → Actions → Variables), so changing the built-in gateway needs no code change, only
+new app releases.
 
 ## Build from source
 
@@ -132,6 +135,10 @@ Ursa's relays take an access token. Release builds bake one in from the `URSA_RE
 repository secret (see [`relays.rs`](crates/ursa-proto/src/relays.rs)); it is never in the
 source. Your own builds have none unless you set `URSA_DEFAULT_RELAY_TOKEN` when building, or
 enter a token in the app's network settings.
+
+The share gateway new accounts make links with is a build setting too: release builds bake in the
+`URSA_DEFAULT_GATEWAY` repository variable (currently `https://share.junephilip.com`). An account
+can always pick its own in Settings, and every device follows it.
 
 ## Contributing
 

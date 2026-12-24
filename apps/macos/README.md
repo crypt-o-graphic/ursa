@@ -22,7 +22,9 @@ bash scripts/bundle.sh                         # dist/Ursa.app and a zip of it
 `build-core.sh` and `bundle.sh` take `arm64`, `x86_64` or `universal` (default: this Mac's).
 With only the command line tools selected, prefix commands with
 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. Set `URSA_DEFAULT_RELAY_TOKEN` when
-building the core to bake in the token for Ursa's own relays, as release builds do.
+building the core to bake in the token for Ursa's own relays, as release builds do, and
+`URSA_DEFAULT_GATEWAY` (e.g. `https://share.junephilip.com`) for the share gateway new accounts
+use; release builds take it from the repository variable of that name.
 
 `URSA_DATA_DIR` runs a separate copy (its own device identity, settings and keychain entries),
 for development beside the real one. Data lives in `~/Library/Application Support/Ursa`

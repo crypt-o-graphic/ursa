@@ -18,6 +18,10 @@ dotnet build -c Release -r win-x64 -p:Platform=x64
 The build copies `target/release/ursa-host.exe` next to `Ursa.exe` when it exists. Use
 `-r win-arm64 -p:Platform=ARM64` on an ARM PC.
 
+The share gateway new accounts make links with is baked in at build time from
+`URSA_DEFAULT_GATEWAY` (release builds: the repository variable of that name, currently
+`https://share.junephilip.com`). Without it an account sets its gateway in the app first.
+
 ## Releases and updates
 
 [`release-windows.yml`](../../.github/workflows/release-windows.yml) publishes the app and

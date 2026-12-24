@@ -27,6 +27,10 @@ bunx tsc --noEmit && bunx eslint src
 CI (`.github/workflows/release-android.yml`) does all of it and keeps the APK as an artifact;
 a push to main with a `feat`/`fix` touching the app or the core releases `android-vX.Y.Z`.
 
+The share gateway new accounts make links with is baked in at build time from
+`URSA_DEFAULT_GATEWAY` (release builds: the repository variable of that name, currently
+`https://share.junephilip.com`). Without it an account sets its gateway in the app first.
+
 ## How it is put together
 
 - `src/core/`: the app's state, as small external stores (`state.ts`) that components read with
