@@ -63,9 +63,24 @@ class GatewayError extends Error {
   }
 }
 
-// What the gateway's refusals mean to someone holding the link.
+// The request got no answer at all.
+class Unreachable extends Error {}
+
+async function request(url, options) {
+  try {
+    return await fetch(url, { cache: 'no-store', credentials: 'omit', ...options });
+  } catch (e) {
+    throw new Unreachable(String(e), { cause: e });
+  }
+}
+
+// What went wrong, to someone holding the link.
 function explain(e) {
-  if (!(e instanceof GatewayError)) {
+  if (!(e instanceof GatewayError) && !(e instanceof Unreachable)) {
+    console.error(e);
+    return "This page couldn't show the files. Reload it, or try another browser.";
+  }
+  if (e instanceof Unreachable) {
     return navigator.onLine === false ? "You're offline." : 'The share server could not be reached. Try again in a moment.';
   }
   const m = e.message || '';
@@ -86,12 +101,10 @@ function explain(e) {
 let clockOffset = 0; // the gateway's clock minus ours, so DPoP proofs aren't refused for skew
 
 async function post(path, body) {
-  const r = await fetch(path, {
+  const r = await request(path, {
     method: 'POST',
     headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
-    cache: 'no-store',
-    credentials: 'omit',
   });
   const date = Date.parse(r.headers.get('date') || '');
   if (!Number.isNaN(date)) clockOffset = date - Date.now();
@@ -130,10 +143,8 @@ async function chunk(n, ref) {
   for (let attempt = 0; ; attempt++) {
     let r;
     try {
-      r = await fetch(url, {
+      r = await request(url, {
         headers: { authorization: `DPoP ${session.token}`, dpop: await proof(url) },
-        cache: 'no-store',
-        credentials: 'omit',
       });
     } catch (e) {
       if (attempt >= RETRIES) throw e;
@@ -147,7 +158,10 @@ async function chunk(n, ref) {
     }
     if (r.ok) {
       touch();
-      return open_chunk(ref.id, ref.key, new Uint8Array(await r.arrayBuffer()));
+      const sealed = await r.arrayBuffer().catch((e) => {
+        throw new Unreachable(String(e), { cause: e }); // cut off part way
+      });
+      return open_chunk(ref.id, ref.key, new Uint8Array(sealed));
     }
     let msg = '';
     try {
@@ -315,16 +329,18 @@ async function start() {
     let passphrase;
     let error = '';
     for (;;) {
+      let m;
       try {
         const keys = await keysFor(link, passphrase);
-        const m = JSON.parse(keys.open_manifest(unb64(prior.manifest)));
+        m = JSON.parse(keys.open_manifest(unb64(prior.manifest)));
         keys.free();
-        return show(m, prior.ends);
       } catch {
         // The manifest didn't open: the link has a passphrase (or a wrong one was typed).
         if (passphrase !== undefined) error = "That passphrase isn't right.";
         passphrase = await askPassphrase(error);
+        continue;
       }
+      return show(m, prior.ends);
     }
   }
 
@@ -466,7 +482,10 @@ let photos = [];
 
 function show(m, ends) {
   manifest = m;
-  for (const f of m.files) f.mime = mimeOf(f);
+  for (const f of m.files) {
+    f.dir ??= ''; // the manifest leaves it out for a file at the top
+    f.mime = mimeOf(f);
+  }
   // A shared folder's files all sit under its own name; the headings start below it.
   const top = m.files.length > 1 && m.files.every((f) => f.dir === m.name || f.dir.startsWith(`${m.name}/`));
   for (const f of m.files) f.shown = top ? f.dir.slice(m.name.length + 1) : f.dir;
@@ -877,6 +896,5 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('hashchange', () => location.reload());
 
 start().catch((e) => {
-  console.error(e);
   status(explain(e), false);
 });
