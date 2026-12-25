@@ -1,5 +1,6 @@
 import { AppState } from 'react-native';
 
+import { albums, refreshAlbums, resetAlbums } from './albums';
 import { libraryOpened, resetLibrary, syncIfStale } from './library';
 import { keepWorking } from './running';
 import { session, start } from './session';
@@ -14,6 +15,9 @@ import { backupNow, commitUploads, resetUploads, restoreQueue } from './uploads'
  * nothing new costs one small head read per node.
  */
 const SYNC_EVERY_MS = 30_000;
+
+/** How often to look while someone may be let in to an album with an invite link, or this account may. */
+const ALBUMS_EVERY_MS = 60_000;
 
 let booted = false;
 
@@ -32,6 +36,8 @@ export function boot() {
     (phase, prev) => {
       if (phase === 'ready' && prev !== 'ready') {
         libraryOpened();
+        // For the invites; the Albums tab says what went wrong, if it still does.
+        refreshAlbums().catch(() => {});
         restoreQueue().then(() => {
           if (session.get().prefs.backup && session.get().phase === 'ready') backupNow();
         });
@@ -39,6 +45,7 @@ export function boot() {
       }
       if (phase === 'welcome') {
         resetLibrary();
+        resetAlbums();
         resetUploads();
         forgetThumbs();
       }
@@ -72,6 +79,10 @@ export function boot() {
   setInterval(() => {
     if (AppState.currentState === 'active' && session.get().phase === 'ready') syncIfStale(SYNC_EVERY_MS - 1000);
   }, SYNC_EVERY_MS);
+
+  setInterval(() => {
+    if (AppState.currentState === 'active' && session.get().phase === 'ready' && albums.get().expecting) refreshAlbums().catch(() => {});
+  }, ALBUMS_EVERY_MS);
 
   start();
 }

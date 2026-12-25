@@ -12,7 +12,12 @@
 //! while offering, answered with `link_decide`. Logs go to stderr.
 //!
 //! Share links: `shares`, `share` (`files`, `folders`, `name`, `expires_in_ms`, `uses`,
-//! `passphrase`), `stop_share {id}`, `share_gateway` and `set_share_gateway {url}`.
+//! `passphrase`, `gateway_only`), `stop_share {id}`, `share_gateway` and `set_share_gateway {url}`.
+//! Someone else's link: `open_link {url, passphrase}`, then `link_thumb`, `download_link` and
+//! `import_link` by the `link_id` it gave, and `close_link`.
+//!
+//! Albums: `albums`, `album {album_id}` (its files), and the commands from `create_album` on.
+//! `sync_albums` picks up what others changed and lists the albums offered to this account.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -129,6 +134,124 @@ enum Command {
     Share(ursa_client::ShareOptions),
     StopShare {
         id: String,
+    },
+    /// Opens someone else's link: `{status: "open", link_id, name, bytes, ends_ms, files}`, or
+    /// `{status: "needs_passphrase"}`.
+    OpenLink {
+        url: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    CloseLink {
+        link_id: String,
+    },
+    LinkThumb {
+        link_id: String,
+        file: u32,
+    },
+    /// Saves files from an open link (by index; none: all of them) into `out_dir`.
+    DownloadLink {
+        link_id: String,
+        #[serde(default)]
+        files: Vec<u32>,
+        out_dir: PathBuf,
+    },
+    /// Copies files from an open link into the library, in `dir` (`None`: the root).
+    ImportLink {
+        link_id: String,
+        #[serde(default)]
+        files: Vec<u32>,
+        #[serde(default)]
+        dir: Option<String>,
+    },
+    Albums,
+    /// An album and its files.
+    Album {
+        album_id: String,
+    },
+    CreateAlbum {
+        name: String,
+        #[serde(default)]
+        file_ids: Vec<String>,
+    },
+    RenameAlbum {
+        album_id: String,
+        name: String,
+    },
+    DeleteAlbum {
+        album_id: String,
+    },
+    SetAlbumCover {
+        album_id: String,
+        #[serde(default)]
+        file_id: Option<String>,
+    },
+    AddToAlbum {
+        album_id: String,
+        file_ids: Vec<String>,
+    },
+    RemoveFromAlbum {
+        album_id: String,
+        file_ids: Vec<String>,
+    },
+    /// Replaces who is in an album: `[{account, role: "contributor" | "viewer"}]`; none: stops sharing.
+    SetAlbumMembers {
+        album_id: String,
+        members: Vec<ursa_client::AlbumPerson>,
+    },
+    SyncAlbums,
+    JoinAlbum {
+        album_id: String,
+    },
+    /// Leaves an album, or turns an offer of one down.
+    LeaveAlbum {
+        album_id: String,
+    },
+    AlbumThumb {
+        album_id: String,
+        key: String,
+    },
+    DownloadAlbum {
+        album_id: String,
+        #[serde(default)]
+        keys: Vec<String>,
+        out_dir: PathBuf,
+    },
+    ImportAlbum {
+        album_id: String,
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default)]
+        dir: Option<String>,
+    },
+    /// An invite link to an album, for people who aren't friends.
+    CreateAlbumLink {
+        album_id: String,
+        #[serde(flatten)]
+        options: ursa_client::AlbumLinkOptions,
+    },
+    AlbumLinks {
+        album_id: String,
+    },
+    StopAlbumLink {
+        link_id: String,
+    },
+    /// Answers someone in `sync_albums`'s `requests`.
+    AnswerAlbumRequest {
+        album_id: String,
+        account: String,
+        accept: bool,
+    },
+    /// What an `ursa-album:` link is to, without using it.
+    PeekAlbumLink {
+        link: String,
+    },
+    /// Uses one: asks to be let in.
+    AskForAlbum {
+        link: String,
+    },
+    CancelAlbumAsk {
+        album_id: String,
     },
     /// The gateway new links are made with (`null`: none set up).
     ShareGateway,
@@ -460,6 +583,101 @@ async fn run(host: &Host, cmd: Command, out: &Out) -> Result<Value> {
         Command::Shares => Ok(json!({ "shares": host.session().await?.shares().await })),
         Command::Share(opts) => Ok(json!({ "share": host.session().await?.share(opts).await? })),
         Command::StopShare { id } => Ok(serde_json::to_value(host.session().await?.stop_share(&id).await?)?),
+        Command::OpenLink { url, passphrase } => {
+            Ok(serde_json::to_value(host.session().await?.open_link(&url, passphrase.as_deref()).await?)?)
+        }
+        Command::CloseLink { link_id } => {
+            host.session().await?.close_link(&link_id);
+            Ok(json!({}))
+        }
+        Command::LinkThumb { link_id, file } => {
+            Ok(json!({ "path": host.session().await?.link_thumb(&link_id, file).await? }))
+        }
+        Command::DownloadLink { link_id, files, out_dir } => {
+            let s = host.session().await?;
+            let o = out.clone();
+            let paths = s.download_link(&link_id, &files, &out_dir, move |d, t| o.progress(d, t)).await?;
+            Ok(json!({ "paths": paths }))
+        }
+        Command::ImportLink { link_id, files, dir } => {
+            let s = host.session().await?;
+            let o = out.clone();
+            let done = s.import_link(&link_id, &files, dir, move |d, t| o.progress(d, t)).await?;
+            Ok(serde_json::to_value(done)?)
+        }
+        Command::Albums => Ok(json!({ "albums": host.session().await?.albums().await? })),
+        Command::Album { album_id } => Ok(serde_json::to_value(host.session().await?.open_album(&album_id).await?)?),
+        Command::CreateAlbum { name, file_ids } => {
+            Ok(json!({ "album_id": host.session().await?.create_album(&name, &file_ids).await? }))
+        }
+        Command::RenameAlbum { album_id, name } => {
+            host.session().await?.rename_album(&album_id, &name).await?;
+            Ok(json!({}))
+        }
+        Command::DeleteAlbum { album_id } => {
+            host.session().await?.delete_album(&album_id).await?;
+            Ok(json!({}))
+        }
+        Command::SetAlbumCover { album_id, file_id } => {
+            host.session().await?.set_album_cover(&album_id, file_id.as_deref()).await?;
+            Ok(json!({}))
+        }
+        Command::AddToAlbum { album_id, file_ids } => {
+            host.session().await?.add_to_album(&album_id, &file_ids).await?;
+            Ok(json!({}))
+        }
+        Command::RemoveFromAlbum { album_id, file_ids } => {
+            host.session().await?.remove_from_album(&album_id, &file_ids).await?;
+            Ok(json!({}))
+        }
+        Command::SetAlbumMembers { album_id, members } => {
+            host.session().await?.set_album_members(&album_id, &members).await?;
+            Ok(json!({}))
+        }
+        Command::SyncAlbums => Ok(serde_json::to_value(host.session().await?.sync_albums().await?)?),
+        Command::JoinAlbum { album_id } => {
+            host.session().await?.join_album(&album_id).await?;
+            Ok(json!({}))
+        }
+        Command::LeaveAlbum { album_id } => {
+            host.session().await?.leave_album(&album_id).await?;
+            Ok(json!({}))
+        }
+        Command::AlbumThumb { album_id, key } => {
+            Ok(json!({ "path": host.session().await?.album_thumb(&album_id, &key).await? }))
+        }
+        Command::DownloadAlbum { album_id, keys, out_dir } => {
+            let s = host.session().await?;
+            let o = out.clone();
+            let paths = s.download_album(&album_id, &keys, &out_dir, move |d, t| o.progress(d, t)).await?;
+            Ok(json!({ "paths": paths }))
+        }
+        Command::ImportAlbum { album_id, keys, dir } => {
+            let s = host.session().await?;
+            let o = out.clone();
+            let done = s.import_album(&album_id, &keys, dir, move |d, t| o.progress(d, t)).await?;
+            Ok(serde_json::to_value(done)?)
+        }
+        Command::CreateAlbumLink { album_id, options } => {
+            Ok(serde_json::to_value(host.session().await?.create_album_link(&album_id, options).await?)?)
+        }
+        Command::AlbumLinks { album_id } => Ok(json!({ "links": host.session().await?.album_links(&album_id).await? })),
+        Command::StopAlbumLink { link_id } => {
+            host.session().await?.stop_album_link(&link_id).await?;
+            Ok(json!({}))
+        }
+        Command::AnswerAlbumRequest { album_id, account, accept } => {
+            host.session().await?.answer_album_request(&album_id, &account, accept).await?;
+            Ok(json!({}))
+        }
+        Command::PeekAlbumLink { link } => {
+            Ok(serde_json::to_value(host.session().await?.peek_album_link(&link).await?)?)
+        }
+        Command::AskForAlbum { link } => Ok(serde_json::to_value(host.session().await?.ask_for_album(&link).await?)?),
+        Command::CancelAlbumAsk { album_id } => {
+            host.session().await?.cancel_album_ask(&album_id).await?;
+            Ok(json!({}))
+        }
         Command::ShareGateway => Ok(json!({ "url": host.session().await?.gateway().await })),
         Command::SetShareGateway { url } => {
             host.session().await?.set_gateway(url.as_deref()).await?;

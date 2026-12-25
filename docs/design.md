@@ -68,7 +68,9 @@ Decided 2026-11-23: we depend on neither Tahoe-LAFS nor Ente. We read both and t
 | Network / relay | observe, record for later | read content, link shards to files |
 | Someone recording today with a future quantum computer | decrypt anything protected only by classical public-key crypto | read stored or shared content |
 | A recipient you shared with | keep what they downloaded forever | read anything you did not share with them |
-| Anyone holding a share link | read the files behind that link until it expires, is used up or is revoked | learn the account, its nodes, their endpoint ids or tickets, the relay token, or any other file; dial a node; list anything |
+| Anyone holding a share link | read the files behind that link until it expires, is used up or is revoked; if the link allows direct download, also learn the account's id and the ids and addresses of the nodes holding it | read any other file; list anything; learn the relay token or the names given to nodes; and, for a link without direct download, learn the account or its nodes, or dial one |
+| A member of a shared album | read what is in it while they are in it; learn the other members' names, account ids and nodes | read any other file; add as someone else, or at all as a viewer; get anything added after they are taken out |
+| Anyone holding an album invite link | learn the album's name and its owner's name, account id and node addresses; ask to join; and get in unasked if the owner made the link without approval | read anything in the album before they are let in; learn who else is in it; get in once the link is stopped, used up or expired, or after being turned down or taken out |
 | The share gateway | see which link is opened when, file sizes, and which shards serve it; fetch those shards while the link lives | read content or names, act as an account, forge or widen a grant, fetch any other object |
 | A lost or stolen device | read what that device could read | keep reading new content after it is revoked |
 
@@ -344,13 +346,15 @@ The account must feel like one thing across phone, laptop and desktop.
 
 ## Sharing
 
-- **Unit of sharing is the album** (or a single file, which is an album of one). Sharing gives
-  the recipient the album key, HPKE-wrapped to their identity key.
-- **Roles**: viewer (reads), contributor (adds to a shared album; their items are wrapped by
-  the same album key, and they pay the storage for their own uploads), owner.
+- **Between Ursa users, the unit of sharing is the album.** Sharing gives the recipient the album
+  key, sealed to their identity key. See [Shared albums](#shared-albums).
+- **Roles**: viewer (reads), contributor (adds to a shared album, and pays the storage for their
+  own uploads), owner.
 - **Links**: `https://share.…/#<secret>` with the secret in the fragment, so no server sees it.
   Optional passphrase, expiry, a use count. Opened in a browser with no account or app, through
-  the share gateway. See [Links for people without Ursa](#links-for-people-without-ursa).
+  the share gateway. See [Links for people without Ursa](#links-for-people-without-ursa). In the
+  app the same link downloads from the nodes. See
+  [Opening a link in the app](#opening-a-link-in-the-app).
 - **Controls, and what they honestly mean**:
   - *Revoke*: rotates the album key so the person gets nothing added later. They keep what they
     downloaded; the UI says so.
@@ -566,6 +570,92 @@ the gateway's refusal (one counted failure) is how the page knows to ask. Downlo
 images, video, audio and text open in the page. **Still to come:** service-worker streaming, so
 very large files save without the File System Access API, and publishing the reader's hash with
 each release.
+
+### Opening a link in the app
+
+**Built (2026-12-24).** The app opens a link the way the web reader does, then downloads without
+the gateway carrying the bytes (`ursa-client::links`, `ursa open`).
+
+1. The app opens the link at the gateway, which checks the passphrase, the expiry and the use
+   count and starts a session, exactly as for a browser. This spends one use.
+2. If the link allows it, the gateway answers a request signed by that session with a **direct
+   pass**: its own signature over the share id, the app's endpoint id and an expiry at most an
+   hour away. With it come the grants and where the shards are.
+3. The app presents the pass and the grant to each node, which checks everything it checks for the
+   gateway (the grant, its budget, that a home node says the share is live) and that the pass is
+   signed by the gateway the grant names, for the endpoint that dialled it. Then it serves shards.
+4. The app fetches from many nodes at once and rebuilds chunks as it does its own files. A chunk
+   the nodes don't give (none reachable, an older node) comes through the gateway, so whatever a
+   browser can download, the app can.
+
+**The owner decides, per link.** Direct download shows the other app the account's id and the ids
+and addresses of its nodes, which the gateway otherwise hides. The permission is an object of its
+own, signed by the account; without it nodes refuse a pass, whatever the gateway says. New links
+have it unless it is switched off ("Direct downloads in Ursa", `ursa share --gateway-only`). Links
+made before this existed don't have it and stay gateway-only. The labels given to nodes are never
+sent to the gateway.
+
+**Import** copies the files into the opener's library: they are downloaded, then stored on the
+opener's own pool under fresh keys, so they outlive the link and cost the sharer nothing.
+
+### Albums
+
+**Built (2026-12-24).** An album is a record in the library index: a name, a cover and which files
+are in it. A file can be in any number of albums; taking it out, or deleting the album, deletes no
+file. Devices merge albums as they do folders: the newest change to each part wins.
+
+### Shared albums
+
+**Built (2026-12-24)** (`ursa-core::albums`, `ursa-client::albums`, `ursa album`). Nobody writes to
+anyone else's storage, so nothing has to be merged between people:
+
+- **The album key** is new for each *epoch*.
+- **A feed per person.** Everyone who may add publishes, on their own home nodes, a signed list of
+  their files in the album, where the shards are, and grants for the nodes holding them, sealed
+  under the album key. The owner's feed also says who is in the album and with which role; what a
+  viewer or a stranger publishes is ignored. The album is all the feeds read together.
+- **An offer** gives one person the key: the owner seals it to their X-Wing key and leaves it on
+  the owner's home node. It becomes an invitation in their app, which they join or decline.
+- **Grants** name the accounts that may read and which shards. They last up to 366 days, but a node
+  serves under one only while a home node of the feed's account says the feed is live, checked as
+  for links.
+- **Taking someone out** ends the old feed at once and starts a new epoch with a new key, which
+  they are not given. They keep what they saved. What *other* contributors added stays readable to
+  them until each contributor's app next syncs and moves to the new epoch.
+- **Leaving** ends the leaver's feed: what they added goes from the album and stays in their
+  library. Deleting the album ends it for everyone.
+- With someone's nodes unreachable, their part shows from the last copy seen, and the app says
+  whose it could not read.
+
+**Invite links** let in someone who is not a friend. A link (`ursa-album:…`) carries a random
+secret, the names, and the owner's nodes; it lasts at most 30 days and can be for a number of people.
+
+- While it is open, the owner's home nodes hold a *door* named by a hash of the secret. Whoever uses
+  the link leaves a *knock* at it: the certificate they connected with and, sealed under the secret
+  and bound to their account, their name and nodes. Nodes learn which account knocked, not which
+  album it is or its key. Knocks are at most 8 KiB, one per person and door, 30 waiting per owner.
+- The owner's app finds the knocks when it syncs. It lets the person in at once, or, as by default,
+  asks the owner first. Then they are a member like any other: the home nodes keep their
+  certificate, and the album's key is sealed to them. Nobody gets in while the owner's app is
+  closed; while a link is open or an answer is awaited, open apps look every minute.
+- They do not become friends, so neither gets space on the other's nodes. They find the owner's
+  nodes from the link, later from the owner's feed.
+- Turning someone down, or taking them out, shuts that album's existing links to that account. A new
+  account made by the same person is a stranger: stop the link too, or keep approval on.
+
+**Copying into the library skips duplicates**, for albums and share links alike. Chunks are sealed
+under each account's own keys, so ids can't be compared between accounts. Each imported file
+remembers which source file it came from, so importing it again costs nothing. Any other file whose
+size and chunk lengths match one in the library is fetched and sealed under this account's keys,
+stopping at the first chunk that differs; if all match, it is the same file. An album does not hide
+that two people each added the same photo.
+
+Limits: an album holds at most 200 people; a feed must fit in one
+object (32 MiB). To seal an offer the owner needs the friend's public keys, which the owner's node
+keeps when the friend's app connects to it, so a new friend must have opened Ursa once after being
+added. Someone who comes by invite link brings theirs. Nodes older than invite links refuse them.
+
+Files are shared as they are, location included; stripping EXIF is still to come.
 
 ## Networking: what to keep, what to write
 

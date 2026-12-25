@@ -114,7 +114,38 @@ ursa shares                                          # id, state, expiry, name, 
 ursa unshare <id>
 ```
 
+Open a link someone sent you. The files come straight from their nodes unless the link was made
+with `--gateway-only`:
+
+```sh
+ursa open <link>                        # what is in it
+ursa open <link> --out Downloads        # save it
+ursa open <link> --import --dir Trips   # copy it into your library
+```
+
 Builds made with `URSA_DEFAULT_GATEWAY` set use that gateway until an account picks another.
+
+### Albums
+
+```sh
+ursa album new Trip Photos/2024/a.jpg Photos/2024/b.jpg    # prints the album's id
+ursa album share <album> --add <friend> --view <friend>    # friends' account ids: may add, may look
+```
+
+Your friend sees it with `ursa album sync`, then `ursa album join <album>`, `ursa album add` and
+`ursa album get`. Sharing again replaces who is in it.
+
+For someone who isn't a friend, make an invite link. They need Ursa, and get no space on your nodes:
+
+```sh
+ursa album invite <album> --add --days 7    # prints the link; --uses 1 for one person, --auto to skip approving
+ursa album sync                             # shows who asked to join
+ursa album answer <album> <account>         # lets them in; --no turns them down
+ursa album uninvite <link id>               # stops the link (ids: ursa album invites <album>)
+```
+
+They run `ursa album ask <link>`, then `ursa album sync` once you have let them in. `ursa album import
+<album>` copies everyone else's files into your library, skipping those you already have.
 
 ## Build from source
 

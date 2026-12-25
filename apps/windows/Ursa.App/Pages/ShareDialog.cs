@@ -21,9 +21,10 @@ internal static class ShareDialog
     ];
 
     /// <param name="what">What is shared, for the title: a name, or "3 items".</param>
-    public static async Task ShowAsync(XamlRoot root, IReadOnlyList<string> files, IReadOnlyList<string> folders, string what)
+    public static async Task ShowAsync(XamlRoot root, IReadOnlyList<string> files, IReadOnlyList<string> folders, string what,
+        IReadOnlyList<string>? albums = null)
     {
-        if (files.Count == 0 && folders.Count == 0) return;
+        if (files.Count == 0 && folders.Count == 0 && albums is not { Count: > 0 }) return;
         var shares = App.Library.Shares;
 
         // Links go through a gateway; without one there is nothing to make.
@@ -82,6 +83,20 @@ internal static class ShareDialog
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, -8, 0, 0),
         };
+        var direct = new ToggleSwitch { Header = "Direct downloads in Ursa", IsOn = true };
+        var directHint = new TextBlock
+        {
+            Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+            Foreground = Ui.Secondary,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 380,
+            Margin = new Thickness(0, -8, 0, 0),
+        };
+        void DescribeDirect() => directHint.Text = direct.IsOn
+            ? "Faster for people who open it in Ursa. Their app sees your account id and your nodes' addresses."
+            : "Everything goes through the gateway, which hides your account and nodes.";
+        direct.Toggled += (_, _) => DescribeDirect();
+        DescribeDirect();
         var error = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false, IsOpen = false };
         // Shown in place of the form while the link is made, so the dialog never just sits there.
         var working = new StackPanel
@@ -113,14 +128,16 @@ internal static class ShareDialog
         {
             Spacing = 16,
             MinWidth = 380,
-            Children = { nameBox, expiry, limitRow, passphrase, passHint, error },
+            Children = { nameBox, expiry, limitRow, passphrase, passHint, direct, directHint, error },
         };
+
+        var scroller = new ScrollViewer { Content = form };
 
         var dialog = new ContentDialog
         {
             XamlRoot = root,
             Title = $"Share {what}",
-            Content = form,
+            Content = scroller,
             PrimaryButtonText = "Create",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
@@ -143,10 +160,10 @@ internal static class ShareDialog
             error.IsOpen = false;
             d.Content = working;
             d.IsPrimaryButtonEnabled = false;
-            foreach (var c in new Control[] { nameBox, expiry, limit, opens, passphrase }) c.IsEnabled = false;
+            foreach (var c in new Control[] { nameBox, expiry, limit, opens, passphrase, direct }) c.IsEnabled = false;
             try
             {
-                var link = await shares.CreateAsync(files, folders, nameBox.Text.Trim(), ms, uses, pass);
+                var link = await shares.CreateAsync(files, folders, nameBox.Text.Trim(), ms, uses, pass, direct.IsOn, albums);
                 d.Content = Done(link, pass);
                 d.Title = "Link ready";
                 d.PrimaryButtonText = "";
@@ -158,9 +175,9 @@ internal static class ShareDialog
                 error.Title = "Couldn't make the link";
                 error.Message = ex.Message;
                 error.IsOpen = true;
-                d.Content = form;
+                d.Content = scroller;
                 d.IsPrimaryButtonEnabled = true;
-                foreach (var c in new Control[] { nameBox, expiry, limit, passphrase }) c.IsEnabled = true;
+                foreach (var c in new Control[] { nameBox, expiry, limit, passphrase, direct }) c.IsEnabled = true;
                 opens.IsEnabled = limit.IsOn;
             }
             finally

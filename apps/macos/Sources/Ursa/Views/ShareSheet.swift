@@ -4,15 +4,27 @@ import SwiftUI
 struct ShareTarget: Identifiable {
     var files: [String]
     var folders: [String]
+    var albums: [String] = []
     /// What the sheet calls it: "“Trip.jpg”" or "3 items".
     var title: String
+    /// What the link is called unless changed; empty: from what it holds.
+    var name = ""
 
-    var id: String { (folders.map { "d:" + $0 } + files.map { "f:" + $0 }).joined(separator: ",") }
+    var id: String { (albums.map { "a:" + $0 } + folders.map { "d:" + $0 } + files.map { "f:" + $0 }).joined(separator: ",") }
 
     init(files: [String], folders: [String], names: [String]) {
         self.files = files
         self.folders = folders
         title = names.count == 1 ? "“\(names[0])”" : "\(names.count) items"
+    }
+
+    /// An album: this account's own files in it.
+    init(album: Album) {
+        files = []
+        folders = []
+        albums = [album.id]
+        title = "“\(album.name)”"
+        name = album.name
     }
 }
 
@@ -36,6 +48,7 @@ struct ShareSheet: View {
     @State private var limitOpens = false
     @State private var opens = 10
     @State private var passphrase = ""
+    @State private var direct = true
     @State private var working = false
     @State private var problem: String?
     @State private var link: ShareLinkInfo?
@@ -90,9 +103,10 @@ struct ShareSheet: View {
             }
             opensRow
             passphraseRow
+            directRow
         }
         .formStyle(.grouped)
-        .frame(minHeight: 200)
+        .frame(minHeight: 290)
         .disabled(working)
     }
 
@@ -119,6 +133,17 @@ struct ShareSheet: View {
                 ? "Optional. With one, the link asks for it before showing anything."
                 : "The link will ask for this. Send it separately from the link.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var directRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Direct downloads in Ursa", isOn: $direct)
+            Text(direct
+                ? "Faster for people who open it in Ursa. Their app sees your account id and your nodes' addresses."
+                : "Everything goes through the gateway, which hides your account and nodes.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -176,9 +201,10 @@ struct ShareSheet: View {
         Task {
             defer { working = false }
             do {
-                link = try await model.share(files: target.files, folders: target.folders, name: name,
+                link = try await model.share(files: target.files, folders: target.folders, albums: target.albums,
+                                             name: name.isEmpty ? target.name : name,
                                              expiresIn: .seconds(expiry.rawValue * 86_400),
-                                             uses: uses, passphrase: passphrase)
+                                             uses: uses, passphrase: passphrase, direct: direct)
             } catch {
                 problem = describe(error)
             }

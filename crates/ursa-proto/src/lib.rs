@@ -19,7 +19,14 @@
 //! `share_grant`s and then `get_shared` the objects they name, and nothing else. A grant is
 //! signed by the account, names this node and the connection's own endpoint id, expires, and
 //! caps the bytes served under its share. `revoke_share` (an authenticated account) stops one
-//! of the account's shares here whatever grants exist.
+//! of the account's shares here whatever grants exist. Where the account allows it, an Ursa app
+//! the gateway let in presents the same grants itself (`share_grant_direct`).
+//!
+//! **Shared albums.** Each person's part of an album is a feed, kept on their own home nodes and
+//! read by the accounts it names (`album_put`, `album_get`, `album_end`). The owner leaves each
+//! person the album's key on its home nodes (`album_offer`, `album_offers`). An authenticated
+//! reader presents the grants a feed carries (`album_grant`) to the nodes holding its pieces, and
+//! fetches them with `get_shared`.
 //!
 //! **Is a share still live?** An owner tells its home nodes with `share_live`. A node serving a
 //! share asks one of the home nodes its grant names with `share_status` (no `auth`), and keeps
@@ -33,8 +40,9 @@ use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use ursa_core::ObjectId;
 use ursa_core::account::{AccountId, DeviceCert};
+use ursa_core::albums::{AlbumDoor, AlbumFeed, AlbumGrant, AlbumKnock, AlbumOffer};
 use ursa_core::head::Head;
-use ursa_core::share::{ShareGrant, ShareId};
+use ursa_core::share::{DirectPass, DirectPermit, ShareGrant, ShareId};
 
 pub mod link;
 pub mod relays;
@@ -97,6 +105,14 @@ pub enum Request {
     ShareGrant {
         grant: Box<ShareGrant>,
     },
+    /// A grant presented by an app the grant's gateway let in, rather than by the gateway: the
+    /// account's permit for that, and the gateway's pass naming this connection's endpoint.
+    /// Needs no `auth`. A node from before direct download refuses it as unknown.
+    ShareGrantDirect {
+        grant: Box<ShareGrant>,
+        permit: Box<DirectPermit>,
+        pass: DirectPass,
+    },
     /// An object named by a grant presented on this connection. Needs no `auth`.
     GetShared {
         share: ShareId,
@@ -111,6 +127,62 @@ pub enum Request {
     ShareLive {
         share: ShareId,
         until_ms: i64,
+    },
+    /// Publishes the caller's feed in a shared album on this home node; `len` bytes of sealed
+    /// body follow. Replaces an older one with the same id. Owners only.
+    AlbumPut {
+        feed: Box<AlbumFeed>,
+        len: u64,
+    },
+    /// An account's feed, for the accounts it names as readers (and its own). The sealed body
+    /// follows, unless its `seq` is `have`.
+    AlbumGet {
+        account: AccountId,
+        id: ShareId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<i64>,
+    },
+    /// Deletes one of the caller's feeds here and stops everything granted under it.
+    AlbumEnd {
+        id: ShareId,
+    },
+    /// Replaces the caller's offers of one album (none: it is not shared any more). Owners only.
+    AlbumOffer {
+        album: String,
+        offers: Vec<AlbumOffer>,
+    },
+    /// The offers waiting here for the caller's account.
+    AlbumOffers,
+    /// Presents an album grant for the rest of this connection; then `get_shared` its objects.
+    AlbumGrant {
+        grant: Box<AlbumGrant>,
+    },
+    /// The certificate of an account granted space here, as one of its devices last showed it:
+    /// how the node's owner learns a friend's keys, to seal something to them. Owners only.
+    AccountCert {
+        account: AccountId,
+    },
+    /// Replaces the doors open here for the caller's album invite links, and answers with who is
+    /// waiting at them ([`Response::knocks`]). Knocks at doors no longer open are dropped. Owners
+    /// only.
+    AlbumDoors {
+        doors: Vec<AlbumDoor>,
+    },
+    /// Asks to be let in to an album of `owner`'s, from an invite link: for any account, at a
+    /// door that is open. Asking again replaces the last time.
+    AlbumKnock {
+        owner: AccountId,
+        door: ShareId,
+        #[serde(with = "ursa_core::account::b64")]
+        sealed: Vec<u8>,
+    },
+    /// The caller has dealt with a knock: it is dropped. With the account's certificate, that is
+    /// kept, as a friend's is ([`Request::AccountCert`]). Owners only.
+    AlbumAnswered {
+        door: ShareId,
+        account: AccountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<Box<DeviceCert>>,
     },
     /// Whether one of an account's shares is live, asked of its home node by a node serving it.
     /// Needs no `auth`. Answered in [`Response::live`].
@@ -146,6 +218,18 @@ pub struct Response {
     pub deleted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freed: Option<u64>,
+    /// For `album_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<Box<AlbumFeed>>,
+    /// For `album_offers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<AlbumOffer>,
+    /// For `album_doors`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knocks: Vec<AlbumKnock>,
+    /// For `account_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<Box<DeviceCert>>,
     /// For `share_status`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
@@ -399,6 +483,16 @@ impl NodeClient {
         self.call(&Request::ShareGrant { grant: Box::new(grant.clone()) }, None).await.map(|_| ())
     }
 
+    /// Presents a share grant this device was let in to use by the grant's gateway.
+    pub async fn share_grant_direct(&self, grant: &ShareGrant, permit: &DirectPermit, pass: &DirectPass) -> Result<()> {
+        let req = Request::ShareGrantDirect {
+            grant: Box::new(grant.clone()),
+            permit: Box::new(permit.clone()),
+            pass: pass.clone(),
+        };
+        self.call(&req, None).await.map(|_| ())
+    }
+
     /// Fetches an object under a share grant presented on this connection, and checks it.
     pub async fn get_shared(&self, share: ShareId, id: ObjectId) -> Result<Vec<u8>> {
         let (r, mut recv) = self.call(&Request::GetShared { share, id }, None).await?;
@@ -424,6 +518,71 @@ impl NodeClient {
     pub async fn share_status(&self, account: AccountId, share: ShareId) -> Result<bool> {
         let (r, _) = self.call(&Request::ShareStatus { account, share }, None).await?;
         r.live.ok_or_else(|| anyhow!("node sent no share status"))
+    }
+
+    pub async fn album_put(&self, feed: &AlbumFeed, body: &[u8]) -> Result<()> {
+        let req = Request::AlbumPut { feed: Box::new(feed.clone()), len: body.len() as u64 };
+        self.call(&req, Some(body)).await.map(|_| ())
+    }
+
+    /// An account's feed: `None` if this node has none. The body is `None` when the feed's `seq`
+    /// is `have`. Checked: signed by that account, and the body is the one it signed.
+    pub async fn album_get(
+        &self,
+        account: AccountId,
+        id: ShareId,
+        have: Option<i64>,
+    ) -> Result<Option<(AlbumFeed, Option<Vec<u8>>)>> {
+        let (r, mut recv) = self.call(&Request::AlbumGet { account, id, have }, None).await?;
+        let Some(feed) = r.feed else { return Ok(None) };
+        if feed.id != id || feed.account.id != account || !feed.verify() {
+            bail!("the node sent an album feed that is not that account's");
+        }
+        let body = match r.len {
+            Some(len) => {
+                let limit = call_timeout(len as usize);
+                let b = tokio::time::timeout(limit, read_body(&mut recv, len)).await.context("album feed")??;
+                if !feed.body.matches(&b) {
+                    bail!("the node sent the wrong bytes for an album feed");
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        Ok(Some((*feed, body)))
+    }
+
+    pub async fn album_end(&self, id: ShareId) -> Result<()> {
+        self.call(&Request::AlbumEnd { id }, None).await.map(|_| ())
+    }
+
+    pub async fn album_offer(&self, album: &str, offers: Vec<AlbumOffer>) -> Result<()> {
+        self.call(&Request::AlbumOffer { album: album.to_string(), offers }, None).await.map(|_| ())
+    }
+
+    pub async fn album_offers(&self) -> Result<Vec<AlbumOffer>> {
+        Ok(self.call(&Request::AlbumOffers, None).await?.0.offers)
+    }
+
+    pub async fn album_grant(&self, grant: &AlbumGrant) -> Result<()> {
+        self.call(&Request::AlbumGrant { grant: Box::new(grant.clone()) }, None).await.map(|_| ())
+    }
+
+    pub async fn album_doors(&self, doors: Vec<AlbumDoor>) -> Result<Vec<AlbumKnock>> {
+        Ok(self.call(&Request::AlbumDoors { doors }, None).await?.0.knocks)
+    }
+
+    pub async fn album_knock(&self, owner: AccountId, door: ShareId, sealed: Vec<u8>) -> Result<()> {
+        self.call(&Request::AlbumKnock { owner, door, sealed }, None).await.map(|_| ())
+    }
+
+    pub async fn album_answered(&self, door: ShareId, account: AccountId, cert: Option<&DeviceCert>) -> Result<()> {
+        let cert = cert.map(|c| Box::new(c.clone()));
+        self.call(&Request::AlbumAnswered { door, account, cert }, None).await.map(|_| ())
+    }
+
+    pub async fn account_cert(&self, account: AccountId) -> Result<Option<DeviceCert>> {
+        Ok(self.call(&Request::AccountCert { account }, None).await?.0.cert.map(|c| *c))
     }
 
     pub async fn has(&self, ids: Vec<ObjectId>) -> Result<Vec<bool>> {

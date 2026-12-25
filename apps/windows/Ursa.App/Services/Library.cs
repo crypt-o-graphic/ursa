@@ -23,6 +23,10 @@ public sealed class Library(HostClient host) : INotifyPropertyChanged
     public Shares Shares => shares ??= new Shares(host);
     private Shares? shares;
 
+    /// <summary>Albums, and share links other people sent.</summary>
+    public Albums Albums => albums ??= new Albums(host, this);
+    private Albums? albums;
+
     /// <summary>Every folder of the library, by path. Replaced whole on each refresh.</summary>
     public IReadOnlyList<FolderEntry> Folders { get; private set; } = [];
 
@@ -108,6 +112,7 @@ public sealed class Library(HostClient host) : INotifyPropertyChanged
                 {
                     await RefreshAsync();
                     _ = ResumeSwitchAsync();
+                    _ = Albums.SyncQuietlyAsync();
                 }
             }
         }
@@ -481,6 +486,21 @@ public sealed class Library(HostClient host) : INotifyPropertyChanged
         bytesDone += delta;
         UpdateTransferText();
     });
+
+    /// <summary>Runs a transfer of <paramref name="size"/> bytes with its share of the bar.</summary>
+    public async Task<T> TransferAsync<T>(long size, Func<IProgress<(long Done, long Total)>, Task<T>> run)
+    {
+        long counted = 0;
+        BeginTransfer(size);
+        try
+        {
+            return await run(Track(() => counted, v => counted = v));
+        }
+        finally
+        {
+            EndTransfer(size, counted);
+        }
+    }
 
     public Task UploadAsync(IReadOnlyList<StorageFile> files) => UploadIntoAsync([.. files], null);
 

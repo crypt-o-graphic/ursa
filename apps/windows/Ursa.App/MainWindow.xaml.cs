@@ -69,6 +69,7 @@ public sealed partial class MainWindow : Window
     {
         Type page = args.IsSettingsSelected ? typeof(SettingsPage) : (args.SelectedItem as NavigationViewItem)?.Tag switch
         {
+            "albums" => typeof(AlbumsPage),
             "files" => typeof(FilesPage),
             "shares" => typeof(SharesPage),
             "pool" => typeof(PoolPage),

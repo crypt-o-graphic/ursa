@@ -1,0 +1,156 @@
+<Page
+    x:Class="Ursa.App.Pages.AlbumsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:services="using:Ursa.App.Services"
+    Background="Transparent"
+    KeyboardAcceleratorPlacementMode="Hidden">
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="F5" Invoked="OnRefreshAccelerator" />
+        <KeyboardAccelerator Key="Escape" Invoked="OnBackAccelerator" />
+    </Page.KeyboardAccelerators>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Padding="32,16,24,8" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button x:Name="BackButton" Click="OnBack" Visibility="Collapsed" AutomationProperties.Name="Back to albums"
+                    ToolTipService.ToolTip="Back (Esc)" Style="{StaticResource SubtleButtonStyle}">
+                <FontIcon Glyph="&#xE72B;" FontSize="16" />
+            </Button>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock x:Name="HeaderTitle" Text="Albums" Style="{StaticResource TitleTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="HeaderSummary" Style="{StaticResource CaptionTextBlockStyle}"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+            <CommandBar Grid.Column="2" Background="Transparent" DefaultLabelPosition="Right"
+                        IsDynamicOverflowEnabled="True" VerticalAlignment="Center">
+                <AppBarButton x:Name="NewButton" Label="New album" Click="OnNew">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE710;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton x:Name="OpenLinkButton" Label="Open link" Click="OnOpenLink">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE71B;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton x:Name="PeopleButton" Label="People" Click="OnPeople" Visibility="Collapsed"
+                              ToolTipService.ToolTip="Share this album with friends, or by invite link">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE716;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton x:Name="DownloadButton" Label="Download" Click="OnDownload" Visibility="Collapsed"
+                              ToolTipService.ToolTip="Save the selected files, or all of them">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE896;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton x:Name="CopyButton" Label="Add all to library" Click="OnCopy" Visibility="Collapsed"
+                              ToolTipService.ToolTip="Keep the others' files in your library. Those you already have are skipped.">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE8C8;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton x:Name="MoreButton" Label="More" Visibility="Collapsed" LabelPosition="Collapsed"
+                              ToolTipService.ToolTip="More">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE712;" />
+                    </AppBarButton.Icon>
+                    <AppBarButton.Flyout>
+                        <MenuFlyout x:Name="MoreMenu" Opening="OnMoreOpening" Placement="Bottom" />
+                    </AppBarButton.Flyout>
+                </AppBarButton>
+                <AppBarButton x:Name="RefreshButton" Label="Refresh" Click="OnRefresh" LabelPosition="Collapsed"
+                              ToolTipService.ToolTip="Refresh (F5)">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE72C;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
+            </CommandBar>
+        </Grid>
+
+        <StackPanel Grid.Row="1" Margin="32,0,24,8" Spacing="8">
+            <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" />
+            <InfoBar x:Name="NoteBar" Severity="Informational" IsOpen="False" />
+            <StackPanel x:Name="Invites" Spacing="8" />
+        </StackPanel>
+
+        <!-- Every album -->
+        <GridView x:Name="AlbumList" Grid.Row="2" Padding="28,0,24,24" SelectionMode="None"
+                  IsItemClickEnabled="True" ItemClick="OnAlbumClick" AutomationProperties.Name="Albums">
+            <GridView.ItemTemplate>
+                <DataTemplate x:DataType="services:Album">
+                    <StackPanel Width="180" Margin="4" Spacing="4" AutomationProperties.Name="{x:Bind Name}">
+                        <Grid Height="180" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
+                            <FontIcon Glyph="&#xE93C;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                      Visibility="{x:Bind Front.ShowGlyph, Mode=OneWay}" />
+                            <Image Source="{x:Bind Front.Thumbnail, Mode=OneWay}" Stretch="UniformToFill"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{x:Bind Detail}" Style="{StaticResource CaptionTextBlockStyle}" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </DataTemplate>
+            </GridView.ItemTemplate>
+        </GridView>
+
+        <!-- One album -->
+        <GridView x:Name="FileList" Grid.Row="2" Padding="28,0,24,24" SelectionMode="Extended" Visibility="Collapsed"
+                  DoubleTapped="OnFileDoubleTapped" SelectionChanged="OnSelectionChanged" AutomationProperties.Name="Files in the album">
+            <GridView.ItemTemplate>
+                <DataTemplate x:DataType="services:AlbumFile">
+                    <Grid Width="160" Height="160" CornerRadius="6" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                          ToolTipService.ToolTip="{x:Bind Tip}" AutomationProperties.Name="{x:Bind Tip}">
+                        <FontIcon Glyph="{x:Bind Item.Glyph}" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                  Visibility="{x:Bind Item.ShowGlyph, Mode=OneWay}" />
+                        <Image Source="{x:Bind Item.Thumbnail, Mode=OneWay}" Stretch="UniformToFill"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        <TextBlock Visibility="{x:Bind Item.ShowGlyph, Mode=OneWay}" Text="{x:Bind Item.Name}" Margin="8"
+                                   VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" />
+                    </Grid>
+                </DataTemplate>
+            </GridView.ItemTemplate>
+        </GridView>
+
+        <StackPanel x:Name="EmptyState" Grid.Row="2" Spacing="12" Visibility="Collapsed"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
+            <FontIcon Glyph="&#xE93C;" FontSize="56" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+            <TextBlock x:Name="EmptyTitle" HorizontalAlignment="Center" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <TextBlock x:Name="EmptyBody" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+
+        <ProgressRing x:Name="LoadingRing" Grid.Row="2" IsActive="False" HorizontalAlignment="Center" VerticalAlignment="Center" />
+
+        <!-- Transfers -->
+        <Border Grid.Row="3" Visibility="{x:Bind Library.IsTransferring, Mode=OneWay}"
+                Margin="24,0,24,16" Padding="16,12" CornerRadius="8"
+                Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+            <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{x:Bind Library.TransferText, Mode=OneWay}" VerticalAlignment="Center"
+                           Style="{StaticResource BodyTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
+                <ProgressBar Grid.Column="1" Value="{x:Bind Library.TransferPercent, Mode=OneWay}"
+                             Maximum="100" VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+    </Grid>
+</Page>

@@ -7,7 +7,7 @@ import { shareFile } from '@/core/files';
 import { loadLibrary, removeMany, saveMany, useLibrary } from '@/core/library';
 import { pickAndUpload } from '@/core/pick';
 import { setPrefs, useSession } from '@/core/session';
-import { setShareTarget } from '@/core/shares';
+import { setAlbumFiles, setShareTarget } from '@/core/shares';
 import { isMedia } from '@/format';
 import { useTheme } from '@/theme';
 import { Grid, type Selection } from '@/ui/gallery/grid';
@@ -84,6 +84,12 @@ export default function Photos() {
     router.push('/share');
   };
 
+  const addToAlbum = () => {
+    setAlbumFiles(chosen().map((i) => i.fileId));
+    clear();
+    router.push('/album-add');
+  };
+
   const del = () => {
     const list = chosen();
     const n = list.length;
@@ -112,6 +118,7 @@ export default function Photos() {
               {selected.size < media.length ? <IconButton icon="select-all" label="Select all" onPress={() => setPicked(new Set(media.map((i) => i.fileId)))} /> : null}
               {selected.size === 1 ? <IconButton icon="share" label="Share" onPress={share} /> : null}
               <IconButton icon="link" label="Share link" onPress={shareLink} />
+              <IconButton icon="library-add" label="Add to album" onPress={addToAlbum} />
               {!busy ? <IconButton icon="download" label="Save to this phone" onPress={save} /> : null}
               {!busy ? <IconButton icon="delete-outline" label="Delete" onPress={del} /> : null}
             </>

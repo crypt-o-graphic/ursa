@@ -42,6 +42,11 @@
             </StackPanel>
             <CommandBar Grid.Column="1" Background="Transparent" DefaultLabelPosition="Right"
                         IsDynamicOverflowEnabled="True" VerticalAlignment="Center">
+                <AppBarButton Label="Open share link" Click="OnOpenLink" ToolTipService.ToolTip="Open a link someone sent you">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE71B;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="RefreshButton" Label="Refresh" Click="OnRefresh" LabelPosition="Collapsed"
                               ToolTipService.ToolTip="Refresh (F5)">
                     <AppBarButton.Icon>

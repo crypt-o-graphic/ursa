@@ -30,6 +30,7 @@ struct FilesView: View {
     @State private var moving: [FileRow] = []
     @State private var confirmDelete: [FileRow] = []
     @State private var sharing: ShareTarget?
+    @State private var newAlbum: NewAlbumFiles?
 
     struct Naming {
         enum Kind { case newFolder, rename(FileRow) }
@@ -56,6 +57,9 @@ struct FilesView: View {
             MoveSheet(rows: moving, current: current) { to in move(moving, to: to) }
         }
         .sheet(item: $sharing) { target in ShareSheet(target: target) }
+        .sheet(item: $newAlbum) { new in
+            AlbumNameSheet(title: "New Album", action: "Create", name: "") { _ = try await model.createAlbum($0, files: new.files) }
+        }
     }
 
     private var page: some View {
@@ -158,6 +162,8 @@ struct FilesView: View {
                 Button("Move To…") { moving = targets }
                 Divider()
                 Button("Share Link…") { share(targets) }
+                AddToAlbumMenu(files: targets.compactMap { $0.file?.fileId }) { newAlbum = NewAlbumFiles(files: $0) }
+                    .disabled(!targets.contains { !$0.isFolder })
                 Divider()
                 Button(targets.count > 1 ? "Delete \(targets.count) Items…" : "Delete…", role: .destructive) { confirmDelete = targets }
             } else {

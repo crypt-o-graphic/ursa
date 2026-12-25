@@ -163,7 +163,7 @@ impl Tree {
 }
 
 /// `"photo.jpg"`, 2 → `"photo (2).jpg"`; a folder (or a name with no extension) gets it at the end.
-fn numbered(name: &str, n: usize, is_dir: bool) -> String {
+pub fn numbered(name: &str, n: usize, is_dir: bool) -> String {
     match name.rfind('.').filter(|&i| !is_dir && i > 0) {
         Some(i) => format!("{} ({n}){}", &name[..i], &name[i..]),
         None => format!("{name} ({n})"),

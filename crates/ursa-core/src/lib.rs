@@ -8,6 +8,7 @@
 //! - [`manifest`]: what a file is made of, sealed under a key only the account can derive.
 
 pub mod account;
+pub mod albums;
 pub mod chunk;
 pub mod coding;
 pub mod crypto;

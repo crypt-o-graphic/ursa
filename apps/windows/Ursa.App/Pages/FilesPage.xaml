@@ -86,6 +86,11 @@
                         <FontIcon Glyph="&#xE72D;" />
                     </AppBarButton.Icon>
                 </AppBarButton>
+                <AppBarButton x:Name="AlbumButton" Label="Add to album" Click="OnAddToAlbum" IsEnabled="False">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE93C;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="RenameButton" Label="Rename" Click="OnRename" IsEnabled="False"
                               ToolTipService.ToolTip="Rename (F2)">
                     <AppBarButton.Icon>

@@ -32,6 +32,11 @@ impl Fetcher {
         self.endpoint.id().to_string()
     }
 
+    /// The endpoint's key: grants name its public half, and it signs the passes for direct download.
+    pub fn endpoint_secret(&self) -> [u8; 32] {
+        self.endpoint.secret_key().to_bytes()
+    }
+
     /// The `n`th sealed chunk of a link: `k` shards, data shards first, asking another node when
     /// one fails; then rebuilt and checked against its id.
     pub async fn chunk(&self, reg: &ShareRegistration, n: usize) -> Result<Vec<u8>> {

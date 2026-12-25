@@ -16,8 +16,8 @@ use ursa_core::ObjectId;
 use ursa_core::head::{NodeRef, ShareRecord};
 use ursa_core::manifest::{FileManifest, StoredRef};
 use ursa_core::share::{
-    GrantBody, MAX_GRANT_HOMES, MAX_GRANT_IDS, MAX_GRANT_MS, MAX_SHARE_CHUNKS, RegistrationBody, ShareGrant, ShareId,
-    ShareManifest, ShareRegistration, ShareSecret, ShareStop, SharedFile,
+    DirectPermit, GrantBody, MAX_GRANT_HOMES, MAX_GRANT_IDS, MAX_GRANT_MS, MAX_SHARE_CHUNKS, RegistrationBody,
+    ShareGrant, ShareId, ShareManifest, ShareRegistration, ShareSecret, ShareStop, SharedFile,
 };
 
 use crate::{Session, now_ms};
@@ -42,6 +42,9 @@ pub struct ShareOptions {
     /// Folders by id, each with everything in it, under its own name.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Albums by id: this account's own files in each, at the top of the link.
+    #[serde(default)]
+    pub albums: Vec<String>,
     /// What the link is called; empty: from what it holds.
     #[serde(default)]
     pub name: String,
@@ -52,6 +55,10 @@ pub struct ShareOptions {
     pub uses: Option<u32>,
     #[serde(default)]
     pub passphrase: Option<String>,
+    /// Serve it through the gateway only. Otherwise an Ursa app that opens it downloads from the
+    /// nodes themselves, which is faster and shows that person this account's id and its nodes.
+    #[serde(default)]
+    pub gateway_only: bool,
 }
 
 /// A link as the apps list it.
@@ -66,6 +73,9 @@ pub struct ShareLink {
     pub expires_ms: i64,
     pub uses: Option<u32>,
     pub passphrase: bool,
+    /// Whether an Ursa app may download it from the nodes themselves.
+    #[serde(default)]
+    pub direct: bool,
     pub files: u32,
     pub bytes: u64,
     pub made_on: String,
@@ -83,6 +93,7 @@ impl ShareLink {
             expires_ms: r.expires_ms,
             uses: r.uses,
             passphrase: r.passphrase,
+            direct: r.direct,
             files: r.files,
             bytes: r.bytes,
             made_on: r.made_on.clone(),
@@ -108,14 +119,16 @@ fn link_url(gateway: &str, secret: &ShareSecret) -> String {
 
 /// An HTTPS client with its own roots, as telemetry's: the platform verifier needs a JNI context
 /// on Android that the core does not have.
-fn http() -> Result<reqwest::Client> {
+pub(crate) fn http_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_certs_only(
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| reqwest::Certificate::from_der(c).ok()),
         )
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("HTTP client")
+        .timeout(timeout)
+}
+
+fn http() -> Result<reqwest::Client> {
+    http_builder(Duration::from_secs(30)).build().context("HTTP client")
 }
 
 async fn post_json<T: Serialize>(client: &reqwest::Client, url: &str, body: &T) -> Result<reqwest::Response> {
@@ -154,6 +167,11 @@ async fn gateway_endpoint(client: &reqwest::Client, gateway: &str) -> Result<Str
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| anyhow!("{gateway} did not say its endpoint id"))
+}
+
+/// A node without what the account calls it: names like "Mum's NAS" are nobody else's business.
+pub(crate) fn unlabelled(n: &NodeRef) -> NodeRef {
+    NodeRef { label: String::new(), ..n.clone() }
 }
 
 /// A file going into a link: where it sits in the link, and its manifest.
@@ -216,7 +234,7 @@ impl Session {
         let passphrase = opts.passphrase.as_deref().map(str::trim).filter(|p| !p.is_empty());
         let expires_ms = now + opts.expires_in_ms;
         let state = self.state().await;
-        let homes: Vec<NodeRef> = state.home_nodes.iter().take(MAX_GRANT_HOMES).cloned().collect();
+        let homes: Vec<NodeRef> = state.home_nodes.iter().take(MAX_GRANT_HOMES).map(unlabelled).collect();
         if homes.is_empty() {
             bail!("the account has no home node to answer for the link");
         }
@@ -266,7 +284,7 @@ impl Session {
         let nodes: Vec<NodeRef> = per_node
             .keys()
             .map(|id| {
-                pool.iter().find(|n| n.id.eq_ignore_ascii_case(id)).cloned().unwrap_or_else(|| NodeRef {
+                pool.iter().find(|n| n.id.eq_ignore_ascii_case(id)).map(unlabelled).unwrap_or_else(|| NodeRef {
                     id: id.clone(),
                     ticket: None,
                     label: String::new(),
@@ -323,7 +341,7 @@ impl Session {
                 )
             })
             .collect();
-        let registration = ShareRegistration::issue(
+        let mut registration = ShareRegistration::issue(
             &self.account,
             RegistrationBody {
                 v: 0,
@@ -338,6 +356,9 @@ impl Session {
                 grants,
             },
         );
+        if !opts.gateway_only {
+            registration.direct = Some(DirectPermit::issue(&self.account, keys.id, &audience, expires_ms));
+        }
         post_json(&client, &format!("{gateway}/api/shares"), &registration).await?;
 
         let record = ShareRecord {
@@ -348,6 +369,7 @@ impl Session {
             expires_ms,
             uses: opts.uses,
             passphrase: passphrase.is_some(),
+            direct: !opts.gateway_only,
             files: picked.len() as u32,
             bytes,
             made_on: self.device_name.clone(),
@@ -407,14 +429,21 @@ impl Session {
 
     /// The files a link takes: each loose file at the top, each folder's files under its name.
     async fn pick(&self, opts: &ShareOptions) -> Result<Vec<Picked>> {
-        if opts.files.is_empty() && opts.folders.is_empty() {
+        if opts.files.is_empty() && opts.folders.is_empty() && opts.albums.is_empty() {
             bail!("nothing to share");
         }
         let tree = self.tree().await?;
+        let mut loose = opts.files.clone();
+        if !opts.albums.is_empty() {
+            let idx = self.index().await?;
+            for a in &opts.albums {
+                loose.extend(idx.album_files(a).into_iter().map(|(f, _)| f.to_hex()));
+            }
+        }
         let by_id: HashMap<&str, &crate::Item> = tree.files.iter().map(|f| (f.file_id.as_str(), f)).collect();
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for id in &opts.files {
+        for id in &loose {
             let item = by_id.get(id.as_str()).ok_or_else(|| anyhow!("no file {}", crate::short(id)))?;
             if seen.insert(id.clone()) {
                 out.push(Picked {
@@ -441,7 +470,7 @@ impl Session {
             }
         }
         if out.is_empty() {
-            bail!("those folders are empty");
+            bail!("there is nothing in there to share");
         }
         Ok(out)
     }

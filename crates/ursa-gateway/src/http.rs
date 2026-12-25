@@ -11,6 +11,10 @@
 //!   spends an open, returns a session token and the sealed share manifest
 //! - `GET  /s/{id}/c/{n}`          the `n`th sealed chunk, with `Authorization: DPoP <token>` and a
 //!   `DPoP` proof signed by the session key; a rotated token comes back in `Ursa-Session-Token`
+//!
+//! For an Ursa app with the link, which opens it the same way:
+//! - `POST /s/{id}/direct`         (session and proof as above) `{endpoint}`, the app's endpoint id:
+//!   a [`DirectAccess`] to fetch from the nodes with, if the link's account allows it
 
 use std::sync::Arc;
 
@@ -24,10 +28,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
-use ursa_core::share::{ShareId, ShareRegistration, ShareStop, verify_open};
+use ursa_core::share::{DirectAccess, DirectPass, ShareId, ShareRegistration, ShareStop, verify_open};
 
 use crate::fetch::Fetcher;
-use crate::sessions::{Lookup, Sessions};
+use crate::sessions::{Lookup, Session, Sessions};
 use crate::shares::Registry;
 
 pub struct App {
@@ -53,6 +57,7 @@ pub fn router(app: Shared, web_dir: Option<std::path::PathBuf>) -> axum::Router 
         .route("/s/{id}/challenge", post(challenge))
         .route("/s/{id}/open", post(open))
         .route("/s/{id}/c/{n}", get(chunk))
+        .route("/s/{id}/direct", post(direct))
         // A registration lists every chunk's shards and every node's grant.
         .layer(DefaultBodyLimit::max(32 << 20))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
@@ -218,46 +223,80 @@ async fn open(State(app): State<Shared>, Path(id): Path<String>, Json(req): Json
     .into_response()
 }
 
+#[allow(clippy::result_large_err)] // as above
+/// Checks a session's token and its proof for this request; then the session.
+async fn authorize(
+    app: &App,
+    headers: &HeaderMap,
+    id: &ShareId,
+    method: Method,
+    path: &str,
+    now: i64,
+) -> Result<Arc<tokio::sync::Mutex<Session>>, Response> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(token) = header("authorization").and_then(|a| a.strip_prefix("DPoP ")) else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "needs a DPoP session token"));
+    };
+    let Some(proof) = header("dpop") else { return Err(fail(StatusCode::UNAUTHORIZED, "needs a DPoP proof")) };
+    let Lookup::Found(session) = app.sessions.lookup(token, now).await else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "no such session; open the link again"));
+    };
+    {
+        let s = session.lock().await;
+        if s.share != *id {
+            return Err(fail(StatusCode::UNAUTHORIZED, "this session is for another link"));
+        }
+        if s.ended(now) {
+            return Err(fail(StatusCode::UNAUTHORIZED, "the session has ended; open the link again"));
+        }
+        let url = format!("{}/s/{id}/{path}", app.public_url);
+        let expect = crate::dpop::Expect { method: method.as_str(), url: &url, token, key: &s.key, now_s: now / 1000 };
+        let jti = crate::dpop::verify(proof, &expect).map_err(|e| fail(StatusCode::UNAUTHORIZED, e))?;
+        if !app.sessions.fresh_jti(jti, now).await {
+            return Err(fail(StatusCode::UNAUTHORIZED, "a DPoP proof is good once"));
+        }
+    }
+    Ok(session)
+}
+
+#[allow(clippy::result_large_err)] // as above
+/// The link's registration, if it is still served.
+async fn live(app: &App, id: &ShareId, now: i64) -> Result<ShareRegistration, Response> {
+    let Some(share) = app.registry.get(id).await else {
+        return Err(fail(StatusCode::GONE, "this link has been stopped"));
+    };
+    let reg = share.lock().await.registration.clone();
+    if now >= reg.serves_until() {
+        return Err(fail(StatusCode::GONE, "this link has expired"));
+    }
+    Ok(reg)
+}
+
+fn with_token(mut resp: Response, rotated: Option<String>) -> Response {
+    if let Some(t) = rotated.and_then(|t| HeaderValue::from_str(&t).ok()) {
+        resp.headers_mut().insert(HeaderName::from_static("ursa-session-token"), t);
+    }
+    resp
+}
+
 async fn chunk(State(app): State<Shared>, Path((id, n)): Path<(String, usize)>, headers: HeaderMap) -> Response {
     let id = match share_id(&id) {
         Ok(id) => id,
         Err(r) => return r,
     };
     let now = now_ms();
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let Some(token) = header("authorization").and_then(|a| a.strip_prefix("DPoP ")) else {
-        return fail(StatusCode::UNAUTHORIZED, "needs a DPoP session token");
+    let session = match authorize(&app, &headers, &id, Method::GET, &format!("c/{n}"), now).await {
+        Ok(s) => s,
+        Err(r) => return r,
     };
-    let Some(proof) = header("dpop") else { return fail(StatusCode::UNAUTHORIZED, "needs a DPoP proof") };
-    let Lookup::Found(session) = app.sessions.lookup(token, now).await else {
-        return fail(StatusCode::UNAUTHORIZED, "no such session; open the link again");
+    let reg = match live(&app, &id, now).await {
+        Ok(r) => r,
+        Err(r) => return r,
     };
-    let mut s = session.lock().await;
-    if s.share != id {
-        return fail(StatusCode::UNAUTHORIZED, "this session is for another link");
-    }
-    if s.ended(now) {
-        return fail(StatusCode::UNAUTHORIZED, "the session has ended; open the link again");
-    }
-    let url = format!("{}/s/{}/c/{n}", app.public_url, id);
-    let expect = crate::dpop::Expect { method: Method::GET.as_str(), url: &url, token, key: &s.key, now_s: now / 1000 };
-    let jti = match crate::dpop::verify(proof, &expect) {
-        Ok(j) => j,
-        Err(e) => return fail(StatusCode::UNAUTHORIZED, e),
-    };
-    if !app.sessions.fresh_jti(jti, now).await {
-        return fail(StatusCode::UNAUTHORIZED, "a DPoP proof is good once");
-    }
-    let Some(share) = app.registry.get(&id).await else {
-        return fail(StatusCode::GONE, "this link has been stopped");
-    };
-    let reg = share.lock().await.registration.clone();
-    if now >= reg.serves_until() {
-        return fail(StatusCode::GONE, "this link has expired");
-    }
     let Some(len) = reg.body.chunks.get(n).map(|c| c.shards.sealed_len) else {
         return fail(StatusCode::NOT_FOUND, "no such chunk");
     };
+    let mut s = session.lock().await;
     if s.served + len > s.budget {
         return fail(StatusCode::TOO_MANY_REQUESTS, "this session has downloaded all it may");
     }
@@ -272,14 +311,55 @@ async fn chunk(State(app): State<Shared>, Path((id, n)): Path<(String, usize)>, 
         Err(e) => {
             session.lock().await.served -= len;
             warn!(share = %id.short(), n, "fetch: {e:#}");
-            return fail(StatusCode::BAD_GATEWAY, "the files are not reachable right now");
+            return with_token(fail(StatusCode::BAD_GATEWAY, "the files are not reachable right now"), rotated);
         }
     };
-    let mut resp = ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response();
-    if let Some(t) = rotated.and_then(|t| HeaderValue::from_str(&t).ok()) {
-        resp.headers_mut().insert(HeaderName::from_static("ursa-session-token"), t);
-    }
-    resp
+    with_token(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(), rotated)
+}
+
+#[derive(Deserialize)]
+struct DirectIn {
+    /// The app's iroh endpoint id: the only one the pass works for.
+    endpoint: String,
+}
+
+/// Lets an app that opened the link fetch from the nodes itself: their grants, and a pass for its
+/// endpoint. Only for links whose account allows it, since it shows the app who and where the
+/// nodes are. What the app may fetch is bounded by the grants, as the gateway is.
+async fn direct(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DirectIn>,
+) -> Response {
+    let id = match share_id(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let now = now_ms();
+    let session = match authorize(&app, &headers, &id, Method::POST, "direct", now).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let reg = match live(&app, &id, now).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Ok(peer) = req.endpoint.parse::<iroh::EndpointId>() else {
+        return fail(StatusCode::BAD_REQUEST, "malformed endpoint id");
+    };
+    let Some(permit) = reg.direct.clone() else {
+        return fail(StatusCode::FORBIDDEN, "this link is served through the gateway only");
+    };
+    let mut s = session.lock().await;
+    s.last_ms = now;
+    let rotated = app.sessions.rotate_if_due(&session, &mut s, now).await;
+    let until = s.ends_ms.min(reg.serves_until());
+    drop(s);
+    let pass = DirectPass::issue(&app.fetcher.endpoint_secret(), id, &peer.to_string(), now, until);
+    info!(share = %id.short(), "direct download allowed");
+    let access = DirectAccess { permit, pass, grants: reg.body.grants, nodes: reg.body.nodes, chunks: reg.body.chunks };
+    with_token(Json(access).into_response(), rotated)
 }
 
 #[cfg(test)]
@@ -317,6 +397,7 @@ mod tests {
     }
 
     struct World {
+        node_addr: iroh::EndpointAddr,
         app: axum::Router,
         secret: ShareSecret,
         plaintext: Vec<u8>,
@@ -329,6 +410,10 @@ mod tests {
 
     /// A node holding one chunk coded 2-of-3, and a gateway with a one-open link to it.
     async fn world(uses: Option<u32>) -> World {
+        world_with(uses, false).await
+    }
+
+    async fn world_with(uses: Option<u32>, direct: bool) -> World {
         // The node, and its owner storing a chunk's shards on it.
         let node_ep = endpoint().await;
         let node_id = node_ep.id().to_string();
@@ -377,6 +462,9 @@ mod tests {
                 size: plaintext.len() as u64,
                 mime: "image/jpeg".into(),
                 modified_ms: 0,
+                created_ms: None,
+                width: None,
+                height: None,
                 chunks: vec![SharedChunk { id: sealed.id, key: sealed.key, len: plaintext.len() as u64 }],
                 thumb: None,
             }],
@@ -391,7 +479,7 @@ mod tests {
                 share: keys.id,
                 account: owner.public().clone(),
                 node: node_id.clone(),
-                audience: gw_id,
+                audience: gw_id.clone(),
                 home: vec![ursa_core::head::NodeRef { id: node_id.clone(), ticket: None, label: String::new() }],
                 not_before_ms: now - 1000,
                 expires_ms: now + 3_600_000,
@@ -399,7 +487,7 @@ mod tests {
                 max_bytes: 1 << 20,
             },
         );
-        let reg = ShareRegistration::issue(
+        let mut reg = ShareRegistration::issue(
             &owner,
             RegistrationBody {
                 v: 0,
@@ -418,10 +506,14 @@ mod tests {
                 grants: vec![grant],
             },
         );
+        if direct {
+            reg.direct = Some(DirectPermit::issue(&owner, keys.id, &gw_id, now + 3_600_000));
+        }
         let app = router(app, None);
         let r = call(&app, post_json("/api/shares", &reg)).await;
         assert_eq!(r.0, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.1));
         World {
+            node_addr: node_ep.addr(),
             app,
             secret,
             plaintext,
@@ -521,6 +613,75 @@ mod tests {
         // The link was good for one open.
         let (st, _) = open(&w, &keys, &session).await;
         assert_eq!(st, StatusCode::GONE);
+    }
+
+    async fn ask_direct(
+        w: &World,
+        id: &ShareId,
+        session: &ed25519_dalek::SigningKey,
+        token: &str,
+        ep: &Endpoint,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut jti = [0u8; 16];
+        getrandom::fill(&mut jti).unwrap();
+        let url = format!("{PUBLIC}/s/{id}/direct");
+        let p = crate::dpop::tests::proof(session, "POST", &url, token, now_ms() / 1000, &hex::encode(jti));
+        let mut req = post_json(&format!("/s/{id}/direct"), &serde_json::json!({ "endpoint": ep.id().to_string() }));
+        req.headers_mut().insert("authorization", format!("DPoP {token}").parse().unwrap());
+        req.headers_mut().insert("dpop", p.parse().unwrap());
+        let (st, body, _) = call(&w.app, req).await;
+        (st, body)
+    }
+
+    #[tokio::test]
+    async fn an_app_the_gateway_let_in_fetches_from_the_node_itself() {
+        let w = world_with(None, true).await;
+        let keys = w.secret.keys(None).unwrap();
+        let session = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let (_, out) = open(&w, &keys, &session).await;
+        let token = out["token"].as_str().unwrap().to_string();
+        let app_ep = endpoint().await;
+        let (st, body) = ask_direct(&w, &keys.id, &session, &token, &app_ep).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let access: DirectAccess = serde_json::from_slice(&body).unwrap();
+
+        let app = NodeClient::connect_anonymous(&app_ep, w.node_addr.clone()).await.unwrap();
+        // The grant alone is still the gateway's only.
+        assert!(app.share_grant(&access.grants[0]).await.is_err());
+        app.share_grant_direct(&access.grants[0], &access.permit, &access.pass).await.unwrap();
+        let set = &access.chunks[0].shards;
+        let mut got = Vec::new();
+        for s in &set.shards[..2] {
+            got.push((s.i as usize, app.get_shared(keys.id, s.id).await.unwrap()));
+        }
+        let avail: Vec<(usize, &[u8])> = got.iter().map(|(i, b)| (*i, b.as_slice())).collect();
+        let sealed = coding::decode(set.code, set.sealed_len as usize, &avail).unwrap();
+        assert_eq!(open_chunk(&w.chunk_id, &w.chunk_key, &sealed).unwrap(), w.plaintext);
+
+        // Another endpoint that got hold of all of it gets nothing.
+        let thief_ep = endpoint().await;
+        let thief = NodeClient::connect_anonymous(&thief_ep, w.node_addr.clone()).await.unwrap();
+        assert!(thief.share_grant_direct(&access.grants[0], &access.permit, &access.pass).await.is_err());
+        // Nor does a pass signed by anyone but the gateway.
+        let forged = DirectPass::issue(&[9; 32], keys.id, &thief_ep.id().to_string(), now_ms(), now_ms() + 60_000);
+        assert!(thief.share_grant_direct(&access.grants[0], &access.permit, &forged).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_link_that_does_not_allow_it_never_names_its_nodes() {
+        let w = world(None).await;
+        let keys = w.secret.keys(None).unwrap();
+        let session = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let (_, out) = open(&w, &keys, &session).await;
+        let token = out["token"].as_str().unwrap().to_string();
+        let ep = endpoint().await;
+        let (st, body) = ask_direct(&w, &keys.id, &session, &token, &ep).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&body).contains(&w.node_addr.id.to_string()));
+        // Without the session, nothing either.
+        let thief = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+        let (st, _) = ask_direct(&w, &keys.id, &thief, &token, &ep).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

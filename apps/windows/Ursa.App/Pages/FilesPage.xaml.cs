@@ -182,6 +182,7 @@ public sealed partial class FilesPage : Page
         DeleteButton.IsEnabled = on && n > 0;
         MoveButton.IsEnabled = on && n > 0;
         ShareButton.IsEnabled = on && n > 0;
+        AlbumButton.IsEnabled = on && Selected.Any(r => !r.IsFolder);
         RenameButton.IsEnabled = on && n == 1;
         OpenButton.IsEnabled = on && n == 1;
         DownloadButton.Label = n > 1 ? $"Download {n}" : "Download";
@@ -206,6 +207,7 @@ public sealed partial class FilesPage : Page
         if (Selected.Count == 1) Add("Open", "", () => Activate(row));
         Add("Download", "", () => DownloadAsync(Selected));
         Add("Share link…", "\uE72D", () => ShareAsync(Selected));
+        if (Selected.Any(r => !r.IsFolder)) Add("Add to album…", "\uE93C", () => AddToAlbumAsync(Selected));
         Add("Rename", "", () => RenameAsync(row), Selected.Count == 1);
         Add("Move to…", "", () => MoveAsync(Selected));
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -352,6 +354,11 @@ public sealed partial class FilesPage : Page
     // Share
 
     private async void OnShare(object sender, RoutedEventArgs e) => await ShareAsync(Selected);
+
+    private async void OnAddToAlbum(object sender, RoutedEventArgs e) => await AddToAlbumAsync(Selected);
+
+    private Task AddToAlbumAsync(IReadOnlyList<FileRow> rows) =>
+        Guard(() => AlbumDialogs.AddAsync(XamlRoot, [.. rows.Where(r => !r.IsFolder).Select(r => r.File!.FileId)]));
 
     private async Task ShareAsync(IReadOnlyList<FileRow> rows)
     {

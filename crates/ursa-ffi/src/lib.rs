@@ -88,6 +88,20 @@ pub struct Status {
     pub open_error: Option<String>,
 }
 
+/// What copying someone's files into the library did.
+#[derive(uniffi::Record)]
+pub struct Imported {
+    pub items: Vec<LibraryItem>,
+    /// How many were not added, being in the library already.
+    pub already: u32,
+}
+
+impl From<ursa_client::Imported> for Imported {
+    fn from(i: ursa_client::Imported) -> Self {
+        Self { items: i.items.into_iter().map(Into::into).collect(), already: i.already }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct LibraryItem {
     pub file_id: String,
@@ -238,6 +252,8 @@ pub struct ShareLinkInfo {
     /// Opens allowed when made; None: any number until it expires.
     pub uses: Option<u32>,
     pub passphrase: bool,
+    /// Whether an Ursa app may download it from the nodes themselves.
+    pub direct: bool,
     pub files: u32,
     pub bytes: u64,
     /// The device that made it.
@@ -255,6 +271,7 @@ impl From<ursa_client::ShareLink> for ShareLinkInfo {
             expires_ms: l.expires_ms,
             uses: l.uses,
             passphrase: l.passphrase,
+            direct: l.direct,
             files: l.files,
             bytes: l.bytes,
             made_on: l.made_on,
@@ -276,6 +293,13 @@ pub struct ShareRequest {
     pub uses: Option<u32>,
     #[uniffi(default = None)]
     pub passphrase: Option<String>,
+    /// Never let an Ursa app download from the nodes themselves, which shows it this account's
+    /// id and nodes.
+    #[uniffi(default = false)]
+    pub gateway_only: bool,
+    /// Albums: the account's own files in each.
+    #[uniffi(default = [])]
+    pub album_ids: Vec<String>,
 }
 
 /// Who heard that a link was stopped. It is gone from the account either way.
@@ -874,6 +898,8 @@ impl UrsaCore {
                 expires_in_ms: request.expires_in_ms,
                 uses: request.uses,
                 passphrase: request.passphrase,
+                gateway_only: request.gateway_only,
+                albums: request.album_ids,
             };
             Ok(inner.session().await?.share(opts).await?.into())
         })
@@ -888,6 +914,249 @@ impl UrsaCore {
             Ok(StopShareReport { gateway: r.gateway, home_nodes: r.home_nodes as u32, nodes: r.nodes as u32 })
         })
         .await
+    }
+
+    /// Opens someone else's share link, spending one of its uses. As JSON:
+    /// `{"status":"open","link_id",…,"files":[…]}` ([`ursa_client::LinkInfo`]) or
+    /// `{"status":"needs_passphrase"}`. It stays open for the calls below until `close_link`.
+    pub async fn open_link(&self, url: String, passphrase: Option<String>) -> Res<String> {
+        let inner = self.inner.clone();
+        // The link is a secret: an error about it is not logged.
+        on_rt_secret(async move {
+            let r = inner.session().await?.open_link(&url, passphrase.as_deref()).await?;
+            Ok(serde_json::to_string(&r)?)
+        })
+        .await
+    }
+
+    /// Forgets an open link.
+    pub async fn close_link(&self, link_id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            inner.session().await?.close_link(&link_id);
+            Ok(())
+        })
+        .await
+    }
+
+    /// The path of a link's file's thumbnail, by the file's index.
+    pub async fn link_thumb(&self, link_id: String, file: u32) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(
+            async move { Ok(inner.session().await?.link_thumb(&link_id, file).await?.to_string_lossy().into_owned()) },
+        )
+        .await
+    }
+
+    /// Saves files from an open link (by index; none: all of them) into `out_dir`, never over what is there. Returns where each went.
+    pub async fn download_link(
+        &self,
+        link_id: String,
+        files: Vec<u32>,
+        out_dir: String,
+        listener: Arc<dyn ProgressListener>,
+    ) -> Res<Vec<String>> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            Ok(inner
+                .session()
+                .await?
+                .download_link(&link_id, &files, &PathBuf::from(out_dir), throttled(listener))
+                .await?
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect())
+        })
+        .await
+    }
+
+    /// Copies files from an open link (by index; none: all of them) into the library, in folder `dir` (`None`: the root).
+    pub async fn import_link(
+        &self,
+        link_id: String,
+        files: Vec<u32>,
+        dir: Option<String>,
+        listener: Arc<dyn ProgressListener>,
+    ) -> Res<Imported> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            Ok(inner.session().await?.import_link(&link_id, &files, dir, throttled(listener)).await?.into())
+        })
+        .await
+    }
+
+    /// The account's albums and those it is in, as JSON ([`ursa_client::AlbumInfo`]).
+    pub async fn albums_json(&self) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.albums().await?)?) }).await
+    }
+
+    /// An album and everyone's files in it, as JSON ([`ursa_client::AlbumView`]).
+    pub async fn album_json(&self, album_id: String) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.open_album(&album_id).await?)?) }).await
+    }
+
+    /// Makes an album of library files; returns its id.
+    pub async fn create_album(&self, name: String, file_ids: Vec<String>) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.create_album(&name, &file_ids).await }).await
+    }
+
+    /// Renames one of the account's own albums.
+    pub async fn rename_album(&self, album_id: String, name: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.rename_album(&album_id, &name).await }).await
+    }
+
+    /// Deletes an album and stops sharing it. Its files stay in the library.
+    pub async fn delete_album(&self, album_id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.delete_album(&album_id).await }).await
+    }
+
+    /// Chooses the file on an album's front; `None`: the newest.
+    pub async fn set_album_cover(&self, album_id: String, file_id: Option<String>) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.set_album_cover(&album_id, file_id.as_deref()).await }).await
+    }
+
+    /// Puts library files in an album: the account's own, or one it may add to.
+    pub async fn add_to_album(&self, album_id: String, file_ids: Vec<String>) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.add_to_album(&album_id, &file_ids).await }).await
+    }
+
+    /// Takes the account's files out of an album. They stay in the library.
+    pub async fn remove_from_album(&self, album_id: String, file_ids: Vec<String>) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.remove_from_album(&album_id, &file_ids).await }).await
+    }
+
+    /// Replaces who is in an album: a JSON array of `{"account", "role": "contributor" | "viewer"}`, all of them friends; an empty one stops sharing it.
+    pub async fn set_album_members(&self, album_id: String, members_json: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            let people: Vec<ursa_client::AlbumPerson> =
+                serde_json::from_str(&members_json).map_err(|e| anyhow!("bad members: {e}"))?;
+            inner.session().await?.set_album_members(&album_id, &people).await
+        })
+        .await
+    }
+
+    /// Picks up what others changed in shared albums and publishes what changed here. As JSON ([`ursa_client::AlbumSync`]): the albums offered to this account, those that ended, and what went wrong.
+    pub async fn sync_albums_json(&self) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.sync_albums().await?)?) }).await
+    }
+
+    /// Joins an album offered to this account.
+    pub async fn join_album(&self, album_id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.join_album(&album_id).await }).await
+    }
+
+    /// Leaves someone's album, or turns an offer of one down.
+    pub async fn leave_album(&self, album_id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.leave_album(&album_id).await }).await
+    }
+
+    /// The path of an album file's thumbnail, by the file's `key`.
+    pub async fn album_thumb(&self, album_id: String, key: String) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(inner.session().await?.album_thumb(&album_id, &key).await?.to_string_lossy().into_owned()) }).await
+    }
+
+    /// Saves files from an album (by `key`; none: all of them) into `out_dir`, never over what is there.
+    pub async fn download_album(
+        &self,
+        album_id: String,
+        keys: Vec<String>,
+        out_dir: String,
+        listener: Arc<dyn ProgressListener>,
+    ) -> Res<Vec<String>> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            Ok(inner
+                .session()
+                .await?
+                .download_album(&album_id, &keys, &PathBuf::from(out_dir), throttled(listener))
+                .await?
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect())
+        })
+        .await
+    }
+
+    /// Copies other people's files from an album (by `key`; none: all of theirs) into the library.
+    pub async fn import_album(
+        &self,
+        album_id: String,
+        keys: Vec<String>,
+        dir: Option<String>,
+        listener: Arc<dyn ProgressListener>,
+    ) -> Res<Imported> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            Ok(inner.session().await?.import_album(&album_id, &keys, dir, throttled(listener)).await?.into())
+        })
+        .await
+    }
+
+    /// Makes an invite link to one of the account's albums, for people who aren't friends. `role`: `contributor` or `viewer`; `uses`: how many people it lets in (`None`: any number); `approve`: whether each waits for a yes. As JSON ([`ursa_client::AlbumLinkInfo`]).
+    pub async fn create_album_link(
+        &self,
+        album_id: String,
+        role: String,
+        expires_in_ms: i64,
+        uses: Option<u32>,
+        approve: bool,
+    ) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            let role = serde_json::from_value(serde_json::Value::String(role)).context("role")?;
+            let opts = ursa_client::AlbumLinkOptions { role, expires_in_ms, uses, approve };
+            Ok(serde_json::to_string(&inner.session().await?.create_album_link(&album_id, opts).await?)?)
+        })
+        .await
+    }
+
+    /// The invite links to one of the account's albums, newest first, as JSON.
+    pub async fn album_links_json(&self, album_id: String) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.album_links(&album_id).await?)?) }).await
+    }
+
+    /// Stops an invite link, by its `id`. Who is in the album stays in.
+    pub async fn stop_album_link(&self, link_id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.stop_album_link(&link_id).await }).await
+    }
+
+    /// Lets someone who asked to join an album in, or turns them down.
+    pub async fn answer_album_request(&self, album_id: String, account: String, accept: bool) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.answer_album_request(&album_id, &account, accept).await }).await
+    }
+
+    /// What an `ursa-album:` invite link is to, without using it, as JSON ([`ursa_client::InvitePeek`]).
+    pub async fn peek_album_link_json(&self, link: String) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.peek_album_link(&link).await?)?) }).await
+    }
+
+    /// Uses an invite link: asks to be let in to the album. Its owner learns this account's id, name and nodes. As JSON ([`ursa_client::InvitePeek`]).
+    pub async fn ask_for_album(&self, link: String) -> Res<String> {
+        let inner = self.inner.clone();
+        on_rt(async move { Ok(serde_json::to_string(&inner.session().await?.ask_for_album(&link).await?)?) }).await
+    }
+
+    /// Stops waiting to be let in to an album.
+    pub async fn cancel_album_ask(&self, id: String) -> Res<()> {
+        let inner = self.inner.clone();
+        on_rt(async move { inner.session().await?.cancel_album_ask(&id).await }).await
     }
 
     /// The gateway new links are made with; None: none is set up (this build has no default).

@@ -7,7 +7,7 @@ import { type Edit, errorText, type FolderEntry, type LibraryItem } from 'ursa-c
 import { openFile, saveFile, shareFile } from '@/core/files';
 import { editTree, loadLibrary, remove, subtree, useLibrary } from '@/core/library';
 import { pickFiles } from '@/core/pick';
-import { setShareTarget } from '@/core/shares';
+import { setAlbumFiles, setShareTarget } from '@/core/shares';
 import { bytes, dayLabel, fileIcon, isMedia } from '@/format';
 import { useTheme } from '@/theme';
 import { Button, Chip, Empty, Fab, Field, Icon, IconButton, ListRow, Notice, Progress, Sheet, TopBar, Txt, withAlpha } from '@/ui/kit';
@@ -233,6 +233,14 @@ export default function Files() {
                   { icon: 'open-in-new', label: 'Open', onPress: () => act(menu.item, openFile) },
                   { icon: 'share', label: 'Share', onPress: () => act(menu.item, shareFile) },
                   { icon: 'link', label: 'Share link', onPress: () => shareLink(menu) },
+                  {
+                    icon: 'library-add',
+                    label: 'Add to album',
+                    onPress: () => {
+                      setAlbumFiles([menu.item.fileId]);
+                      router.push('/album-add');
+                    },
+                  },
                   { icon: 'download', label: 'Save to this phone', onPress: () => act(menu.item, saveFile) },
                   { icon: 'drive-file-rename-outline', label: 'Rename', onPress: () => rename(menu) },
                   { icon: 'drive-file-move', label: 'Move to…', onPress: () => setMoving(menu) },
