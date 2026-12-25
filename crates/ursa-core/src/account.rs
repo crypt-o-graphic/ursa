@@ -402,7 +402,7 @@ impl Account {
     }
 }
 
-pub(crate) mod b64 {
+pub mod b64 {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};

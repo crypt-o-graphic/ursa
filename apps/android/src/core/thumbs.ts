@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Ursa } from 'ursa-core';
+
+import { thumbUri } from './borrowed';
 
 /** Decrypted thumbnails, fetched at most six at a time and remembered for the session. */
 const cache = new Map<string, Promise<string | null>>();
@@ -27,7 +28,7 @@ export function thumb(fileId: string): Promise<string | null> {
     p = (async () => {
       await slot();
       try {
-        return await Ursa.thumb(fileId);
+        return await thumbUri(fileId);
       } catch {
         cache.delete(fileId); // try again next time it is on screen
         return null;

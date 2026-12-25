@@ -73,3 +73,22 @@ import Testing
         #expect(StorageReport.Choice.ratio(5.0 / 3.0) == "1.67")
     }
 }
+
+/// Other people's files wear a `LibraryFile`'s clothes: the id has to lead back to them.
+@Suite struct ImportedWords {
+    @Test func sayWhatWasAddedAndSkipped() {
+        #expect(importedText(added: 1, already: 0) == "Added 1 file to your library.")
+        #expect(importedText(added: 3, already: 1) == "Added 3 files to your library. 1 was already in your library.")
+        #expect(importedText(added: 0, already: 2) == "Nothing new: 2 were already in your library.")
+    }
+}
+
+@Suite struct BorrowedFiles {
+    @Test func idsRoundTrip() {
+        for b in [Borrowed.album(id: "a1", key: "acc/file"), .link(id: "l1", index: 7)] {
+            #expect(Borrowed(b.fileId) == b)
+        }
+        #expect(Borrowed("0123456789abcdef") == nil)
+        #expect(Borrowed("link|l1|x") == nil)
+    }
+}

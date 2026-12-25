@@ -21,11 +21,13 @@ public sealed class Shares(HostClient host)
 
     /// <summary>
     /// Makes a link to <paramref name="files"/> and <paramref name="folders"/> (by id).
+    /// <paramref name="albums"/> bring this account's own files in each.
     /// <paramref name="name"/> empty: named from what it holds. <paramref name="uses"/> null:
     /// opens until it expires. <paramref name="passphrase"/> null: none.
+    /// <paramref name="direct"/>: an Ursa app that opens it may download from the nodes themselves.
     /// </summary>
     public async Task<ShareLink> CreateAsync(IReadOnlyList<string> files, IReadOnlyList<string> folders, string name,
-        long expiresInMs, int? uses, string? passphrase)
+        long expiresInMs, int? uses, string? passphrase, bool direct = true, IReadOnlyList<string>? albums = null)
     {
         var r = await host.CallAsync("share", new
         {
@@ -35,6 +37,8 @@ public sealed class Shares(HostClient host)
             expires_in_ms = Math.Clamp(expiresInMs, 1, MaxExpiresMs),
             uses,
             passphrase,
+            gateway_only = !direct,
+            albums = albums ?? [],
         });
         return ShareLink.FromJson(r.GetProperty("share"));
     }
@@ -56,7 +60,7 @@ public sealed class Shares(HostClient host)
 
 /// <summary>A share link as the host lists it (<c>ursa_client::ShareLink</c>).</summary>
 public sealed record ShareLink(string Id, string Url, string Name, long CreatedMs, long ExpiresMs, int? Uses,
-    bool Passphrase, int Files, long Bytes, string MadeOn, bool Expired)
+    bool Passphrase, int Files, long Bytes, string MadeOn, bool Expired, bool Direct)
 {
     public static ShareLink FromJson(JsonElement e) => new(
         e.GetProperty("id").GetString() ?? "",
@@ -69,7 +73,8 @@ public sealed record ShareLink(string Id, string Url, string Name, long CreatedM
         e.TryGetProperty("files", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetInt32() : 0,
         e.TryGetProperty("bytes", out var b) && b.ValueKind == JsonValueKind.Number ? b.GetInt64() : 0,
         e.TryGetProperty("made_on", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() ?? "" : "",
-        e.TryGetProperty("expired", out var x) && x.ValueKind == JsonValueKind.True);
+        e.TryGetProperty("expired", out var x) && x.ValueKind == JsonValueKind.True,
+        e.TryGetProperty("direct", out var d) && d.ValueKind == JsonValueKind.True);
 
     /// <summary>Expired by the host's word, or since it was listed.</summary>
     public bool IsExpired => Expired || ExpiresMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -81,7 +86,7 @@ public sealed record ShareLink(string Id, string Url, string Name, long CreatedM
     public string MadeOnText => string.IsNullOrEmpty(MadeOn) ? "" : $"Made on {MadeOn}";
     public string CreatedText => DateTimeOffset.FromUnixTimeMilliseconds(CreatedMs).ToLocalTime().ToString("d MMM yyyy, HH:mm");
     /// <summary>Everything under the title, on one line.</summary>
-    public string Summary => string.Join(" · ", new[] { Detail, ExpiryText, UsesText, MadeOnText }.Where(s => s.Length > 0));
+    public string Summary => string.Join(" · ", new[] { Detail, ExpiryText, UsesText, Direct ? "Direct downloads" : "", MadeOnText }.Where(s => s.Length > 0));
     public bool HasPassphrase => Passphrase;
     public bool CanCopy => !IsExpired;
 

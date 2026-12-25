@@ -21,7 +21,7 @@ actor Thumbs {
         defer { release() }
         if Task.isCancelled { return nil }
         if let hit = cache.object(forKey: fileId as NSString) { return hit }
-        guard let path = try? await model.core.thumb(fileId: fileId),
+        guard let path = try? await model.thumbPath(fileId),
               let image = Self.decode(URL(fileURLWithPath: path)) else { return nil }
         cache.setObject(image, forKey: fileId as NSString)
         return image

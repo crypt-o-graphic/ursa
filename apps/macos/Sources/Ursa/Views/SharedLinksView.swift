@@ -5,6 +5,7 @@ struct SharedLinksView: View {
     @Environment(AppModel.self) private var model
     @State private var loading = false
     @State private var stopping: ShareLinkInfo?
+    @State private var opening = false
     /// Said after a stop the gateway didn't hear.
     @State private var note: String?
 
@@ -14,7 +15,11 @@ struct SharedLinksView: View {
             list
         }
         .navigationSubtitle(summary)
+        .sheet(isPresented: $opening) { OpenLinkSheet() }
         .toolbar {
+            Button("Open Share Link…", systemImage: "link.badge.plus") { opening = true }
+                .disabled(!model.connected)
+                .help("Open a link someone sent you")
             Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
                 .help("Read the links again (⌘R)")
         }
@@ -159,6 +164,7 @@ struct ShareRow: View {
         if !link.expired {
             parts.append("Expires \(link.expires.formatted(.relative(presentation: .named)))")
         }
+        if link.direct { parts.append("Direct downloads") }
         if let uses = link.uses { parts.append(uses == 1 ? "1 open" : "\(uses) opens") }
         return parts.joined(separator: " · ")
     }

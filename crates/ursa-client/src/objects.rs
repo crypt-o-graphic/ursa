@@ -46,6 +46,80 @@ pub(crate) fn codes_for(protection: Option<Code>, domains: usize) -> Result<(Cod
     Ok((big, small))
 }
 
+/// Reads `k` shards with `get` (data shards first, so a healthy read needs no decoding), asking
+/// more nodes as others fail or are slow, then rebuilds and checks the object.
+pub(crate) async fn gather<F, Fut>(
+    id: &ObjectId,
+    set: &ShardSet,
+    is_down: impl Fn(&str) -> bool,
+    get: F,
+) -> Result<Vec<u8>>
+where
+    F: Fn(&ShardRef) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    let k = set.code.k as usize;
+    let mut queue: Vec<&ShardRef> = set.shards.iter().collect();
+    // Data shards first (no decoding needed), and nodes known to be down last.
+    queue.sort_by_key(|s| (is_down(&s.node), s.i));
+    queue.reverse(); // pop() takes the first
+    let mut got: Vec<(usize, Vec<u8>)> = Vec::with_capacity(k);
+    let mut inflight = FuturesUnordered::new();
+    let mut errors = Vec::new();
+    let start = |s: &ShardRef| {
+        let (i, node, fetch) = (s.i as usize, s.node.clone(), get(s));
+        async move { (i, node, fetch.await) }
+    };
+    while inflight.len() < k {
+        match queue.pop() {
+            Some(s) => inflight.push(start(s)),
+            None => break,
+        }
+    }
+    loop {
+        // A shard that is slow to come (a node that is off, or slow) does not hold the object
+        // up: after HEDGE_AFTER with nothing back, one more shard is asked for, and the first
+        // k to arrive win.
+        let (i, node, r) = match tokio::time::timeout(HEDGE_AFTER, inflight.next()).await {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            Err(_) => {
+                if let Some(s) = queue.pop() {
+                    Stats::hedge();
+                    inflight.push(start(s));
+                }
+                continue;
+            }
+        };
+        match r {
+            Ok(bytes) => {
+                got.push((i, bytes));
+                if got.len() == k {
+                    break;
+                }
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e:#}", short(&node)));
+                if let Some(s) = queue.pop() {
+                    inflight.push(start(s));
+                }
+            }
+        }
+    }
+    if got.len() < k {
+        bail!("only {} of the {} shards needed answered ({})", got.len(), k, errors.join("; "));
+    }
+    if got.iter().any(|(i, _)| *i >= k) {
+        Stats::decoded();
+    }
+    let avail: Vec<(usize, &[u8])> = got.iter().map(|(i, b)| (*i, b.as_slice())).collect();
+    let bytes = coding::decode(set.code, set.sealed_len as usize, &avail).map_err(|e| anyhow!("{e}"))?;
+    if !id.matches(&bytes) {
+        bail!("rebuilt object does not match {id}");
+    }
+    Ok(bytes)
+}
+
 impl Session {
     /// Codes `bytes` and puts shard `i` on `nodes[(rotate + i) % len]`, all in parallel. A node
     /// that refuses is replaced by the next unused one, if any.
@@ -119,78 +193,28 @@ impl Session {
         })
     }
 
-    /// Reads `k` shards (data shards first, so a healthy read needs no decoding), asking more
-    /// nodes as others fail, then rebuilds and checks the object.
+    /// Reads an object of this account's from the pool; see [`gather`].
     pub(crate) async fn fetch_object(&self, id: &ObjectId, set: &ShardSet) -> Result<Vec<u8>> {
         let state = self.state().await;
-        let k = set.code.k as usize;
-        let mut queue: Vec<&ShardRef> = set.shards.iter().collect();
-        // Data shards first (no decoding needed), and nodes known to be down last.
-        queue.sort_by_key(|s| (self.is_down(&s.node), s.i));
-        queue.reverse(); // pop() takes the first
-        let mut got: Vec<(usize, Vec<u8>)> = Vec::with_capacity(k);
-        let mut inflight = FuturesUnordered::new();
-        let mut errors = Vec::new();
-        let start = |s: &ShardRef| {
-            let node = self.node_ref(&s.node, &state);
-            let (i, sid) = (s.i as usize, s.id);
-            async move {
-                let started = std::time::Instant::now();
-                let r = async { self.node(&node).await?.get(sid).await }.await;
-                Stats::shard(&node.id, r.as_ref().map_or(0, |b| b.len()), started.elapsed(), r.is_ok());
-                (i, node.id.clone(), r)
-            }
-        };
-        while inflight.len() < k {
-            match queue.pop() {
-                Some(s) => inflight.push(start(s)),
-                None => break,
-            }
-        }
-        loop {
-            // A shard that is slow to come (a node that is off, or slow) does not hold the object
-            // up: after HEDGE_AFTER with nothing back, one more shard is asked for, and the first
-            // k to arrive win.
-            let next = match tokio::time::timeout(HEDGE_AFTER, inflight.next()).await {
-                Ok(Some(next)) => next,
-                Ok(None) => break,
-                Err(_) => {
-                    if let Some(s) = queue.pop() {
-                        Stats::hedge();
-                        inflight.push(start(s));
+        gather(
+            id,
+            set,
+            |node| self.is_down(node),
+            |s| {
+                let node = self.node_ref(&s.node, &state);
+                let sid = s.id;
+                async move {
+                    let started = std::time::Instant::now();
+                    let r = async { self.node(&node).await?.get(sid).await }.await;
+                    Stats::shard(&node.id, r.as_ref().map_or(0, |b| b.len()), started.elapsed(), r.is_ok());
+                    if r.is_err() {
+                        self.drop_conn(&node.id).await;
                     }
-                    continue;
+                    r
                 }
-            };
-            let (i, node, r) = next;
-            match r {
-                Ok(bytes) => {
-                    got.push((i, bytes));
-                    if got.len() == k {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    self.drop_conn(&node).await;
-                    errors.push(format!("{}: {e:#}", short(&node)));
-                    if let Some(s) = queue.pop() {
-                        inflight.push(start(s));
-                    }
-                }
-            }
-        }
-        if got.len() < k {
-            bail!("only {} of the {} shards needed answered ({})", got.len(), k, errors.join("; "));
-        }
-        if got.iter().any(|(i, _)| *i >= k) {
-            Stats::decoded();
-        }
-        let avail: Vec<(usize, &[u8])> = got.iter().map(|(i, b)| (*i, b.as_slice())).collect();
-        let bytes = coding::decode(set.code, set.sealed_len as usize, &avail).map_err(|e| anyhow!("{e}"))?;
-        if !id.matches(&bytes) {
-            bail!("rebuilt object does not match {id}");
-        }
-        Ok(bytes)
+            },
+        )
+        .await
     }
 
     /// For each shard: does its node still have it? Unreachable counts as no.

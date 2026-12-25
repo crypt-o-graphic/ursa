@@ -11,9 +11,12 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 use ursa_core::ObjectId;
-use ursa_core::account::AccountId;
+use ursa_core::account::{AccountId, DeviceCert};
+use ursa_core::albums::{
+    AlbumDoor, AlbumFeed, AlbumGrant, AlbumKnock, AlbumOffer, MAX_ALBUM_GRANT_MS, MAX_ALBUM_READERS, MAX_KNOCK,
+};
 use ursa_core::head::{Head, NodeRef};
-use ursa_core::share::{CLOCK_SKEW_MS, MAX_GRANT_MS, ShareGrant, ShareId};
+use ursa_core::share::{CLOCK_SKEW_MS, DirectPass, DirectPermit, MAX_GRANT_MS, ShareGrant, ShareId};
 use ursa_proto::{
     GrantInfo, MAX_OBJECT, NodeClient, NodeInfo, Request, Response, Role, parse_addr, read_body, read_header,
     write_header,
@@ -50,6 +53,10 @@ struct Inner {
     live: RwLock<HashMap<(AccountId, ShareId), i64>>,
     /// As a node serving shares: what their home nodes last said.
     status: Mutex<HashMap<ShareKey, Arc<Mutex<Status>>>>,
+    /// Serialises changes to feeds and offers.
+    albums: Mutex<()>,
+    /// Granted accounts whose certificate is known to be kept.
+    certs: Mutex<HashSet<AccountId>>,
     /// The node's own endpoint, to ask home nodes with. Set once it is bound.
     endpoint: OnceLock<Endpoint>,
     /// [`StatusTiming::default`] unless set.
@@ -94,13 +101,24 @@ type ShareKey = (AccountId, ShareId);
 const MAX_STATUSES: usize = 10_000;
 
 /// Most share grants one connection may hold at once.
-const MAX_GRANTS_PER_CONNECTION: usize = 64;
+const MAX_GRANTS_PER_CONNECTION: usize = 256;
+/// Most objects one feed's grants may name on a connection, all its parts together.
+const MAX_ALBUM_IDS: usize = 200_000;
+/// Most offers an owner may leave here, all its albums together.
+const MAX_OFFERS: usize = 2_000;
+/// Most open album invite links per owner.
+const MAX_DOORS: usize = 200;
+/// Most people waiting to be let in to one owner's albums. All of them go in one answer, under
+/// the header's limit, and strangers can't fill the disk.
+const MAX_KNOCKS: usize = 30;
 
 /// What a connection has established: an account (after `auth`), and the share grants it has
 /// presented (the gateway's connections have only those).
 #[derive(Default)]
 struct Session {
     account: Option<AccountId>,
+    /// What `account` authenticated with ([`Node::remember_cert`]).
+    cert: Option<Box<DeviceCert>>,
     shares: HashMap<ShareId, Arc<Presented>>,
 }
 
@@ -111,6 +129,8 @@ struct Presented {
     ids: HashSet<ObjectId>,
     max_bytes: u64,
     expires_ms: i64,
+    /// An album grant's `rev`: more parts with the same one add to `ids`.
+    rev: Option<i64>,
 }
 
 impl std::fmt::Debug for Inner {
@@ -158,6 +178,8 @@ impl Node {
                 served: Mutex::new(HashMap::new()),
                 live: RwLock::new(live),
                 status: Mutex::new(HashMap::new()),
+                albums: Mutex::new(()),
+                certs: Mutex::new(HashSet::new()),
                 endpoint: OnceLock::new(),
                 timing: OnceLock::new(),
             }),
@@ -272,14 +294,15 @@ impl Node {
 
     /// Refuses the share here until every grant for it has expired, and stops answering for it
     /// as its home node.
-    async fn record_revoked(&self, account: AccountId, share: ShareId) -> Result<()> {
+    /// `longest_ms`: the longest a grant for it may live.
+    async fn record_revoked(&self, account: AccountId, share: ShareId, longest_ms: i64) -> Result<()> {
         let now = now_ms();
         {
             let mut revoked = self.inner.revoked.write().await;
             let mut next = revoked.clone();
             next.retain(|_, until| *until > now);
             // Every grant for it ends by then (`ShareGrant::check`).
-            next.insert((account, share), now + MAX_GRANT_MS + CLOCK_SKEW_MS);
+            next.insert((account, share), now + longest_ms + CLOCK_SKEW_MS);
             let list: Vec<RevokedShare> = next
                 .iter()
                 .map(|((account, share), until_ms)| RevokedShare {
@@ -406,12 +429,39 @@ impl Node {
         Err(last)
     }
 
-    /// Checks a share grant and keeps it for the rest of the connection.
-    async fn present(&self, who: &str, session: &Mutex<Session>, grant: &ShareGrant) -> Response {
+    /// Checks a share grant and keeps it for the rest of the connection. `direct`: presented by
+    /// an app the grant's gateway let in, not by the gateway itself.
+    async fn present(
+        &self,
+        who: &str,
+        session: &Mutex<Session>,
+        grant: &ShareGrant,
+        direct: Option<(&DirectPermit, &DirectPass)>,
+    ) -> Response {
         let b = &grant.body;
-        if let Err(e) = grant.check(&self.inner.node_id, who, now_ms()) {
+        let now = now_ms();
+        // The grant is always checked against the endpoint it names; a pass from that endpoint,
+        // where the account permits passes, lets this connection stand in for it.
+        let mut expires_ms = b.expires_ms;
+        let presenter = match direct {
+            None => who,
+            Some((_, pass)) => {
+                if !pass.check(&b.audience, &b.share, who, now) {
+                    warn!(%who, share = %b.share.short(), "direct pass refused");
+                    return Response::err("the pass is not for this connection, or has expired");
+                }
+                expires_ms = expires_ms.min(pass.expires_ms);
+                &b.audience
+            }
+        };
+        if let Err(e) = grant.check(&self.inner.node_id, presenter, now) {
             warn!(%who, share = %b.share.short(), "share grant refused: {e}");
             return Response::err(e);
+        }
+        // After the grant, whose signature shows `b.account` is the account's own keys.
+        if direct.is_some_and(|(permit, _)| !permit.check(&b.account, &b.share, &b.audience, now)) {
+            warn!(%who, share = %b.share.short(), "direct permit refused");
+            return Response::err("the account does not allow direct download of this share");
         }
         let account = b.account.id;
         if self.role(&account).await.0 == Role::None {
@@ -434,11 +484,215 @@ impl Node {
                 home: b.home.clone(),
                 ids: b.ids.iter().copied().collect(),
                 max_bytes: b.max_bytes,
-                expires_ms: b.expires_ms,
+                expires_ms,
+                rev: None,
             }),
         );
         debug!(%who, account = %account.short(), share = %b.share.short(), objects = b.ids.len(), "share grant");
         Response::ok()
+    }
+
+    /// Checks an album grant for the account this connection is authenticated as, and keeps it.
+    async fn present_album(&self, reader: AccountId, session: &Mutex<Session>, grant: &AlbumGrant) -> Response {
+        let b = &grant.body;
+        if let Err(e) = grant.check(&self.inner.node_id, &reader, now_ms()) {
+            warn!(reader = %reader.short(), feed = %b.feed.short(), "album grant refused: {e}");
+            return Response::err(e);
+        }
+        let account = b.account.id;
+        if self.role(&account).await.0 == Role::None {
+            return Response::err("this node does not store for that account");
+        }
+        if self.is_revoked(&account, &b.feed).await {
+            return Response::err("this share was stopped");
+        }
+        if let Err(e) = self.confirm_live(account, b.feed, &b.home).await {
+            return Response::err(e);
+        }
+        let mut s = session.lock().await;
+        let mut ids: HashSet<ObjectId> = b.ids.iter().copied().collect();
+        match s.shares.get(&b.feed) {
+            // Another part of the same publishing.
+            Some(p) if p.account == account && p.rev == Some(b.rev) => ids.extend(p.ids.iter().copied()),
+            None if s.shares.len() >= MAX_GRANTS_PER_CONNECTION => {
+                return Response::err("too many share grants on one connection");
+            }
+            _ => {}
+        }
+        if ids.len() > MAX_ALBUM_IDS {
+            return Response::err("that album is too big");
+        }
+        s.shares.insert(
+            b.feed,
+            Arc::new(Presented {
+                account,
+                home: b.home.clone(),
+                ids,
+                // People in an album are its owner's choice, by name; only links, which can be
+                // passed around, have a budget.
+                max_bytes: u64::MAX,
+                expires_ms: b.expires_ms,
+                rev: Some(b.rev),
+            }),
+        );
+        Response::ok()
+    }
+
+    /// Keeps a granted account's certificate, so this node's owner can learn its keys.
+    async fn remember_cert(&self, cert: &DeviceCert) -> Result<()> {
+        let account = cert.account.id;
+        if self.role(&account).await.0 != Role::Granted || self.inner.certs.lock().await.contains(&account) {
+            return Ok(());
+        }
+        if self.inner.store.cert(&account).await?.is_none() {
+            self.inner.store.set_cert(cert).await?;
+        }
+        self.inner.certs.lock().await.insert(account);
+        Ok(())
+    }
+
+    async fn album_put(&self, account: AccountId, feed: AlbumFeed, body: Vec<u8>) -> Result<Response> {
+        if feed.account.id != account || !feed.verify() {
+            return Ok(Response::err("the feed is not signed by your account"));
+        }
+        if !feed.body.matches(&body) {
+            return Ok(Response::err("the feed's body is not the one it names"));
+        }
+        if self.is_revoked(&account, &feed.id).await {
+            return Ok(Response::err("this share was stopped"));
+        }
+        let _one = self.inner.albums.lock().await;
+        if self.inner.store.feed(&account, &feed.id).await?.is_some_and(|f| f.seq >= feed.seq) {
+            return Ok(Response::err("a newer feed is already here"));
+        }
+        self.inner.store.set_feed(&feed, body).await?;
+        debug!(account = %account.short(), feed = %feed.id.short(), readers = feed.readers.len(), "album feed");
+        Ok(Response::ok())
+    }
+
+    async fn album_offer(&self, account: AccountId, album: &str, new: Vec<AlbumOffer>) -> Result<Response> {
+        if new.len() > MAX_ALBUM_READERS || new.iter().any(|o| o.album != album || o.from.id != account) {
+            return Ok(Response::err("malformed offers"));
+        }
+        let _one = self.inner.albums.lock().await;
+        let mut offers = self.inner.store.offers(&account).await?;
+        offers.retain(|o| o.album != album);
+        offers.extend(new);
+        if offers.len() > MAX_OFFERS {
+            return Ok(Response::err("too many album offers"));
+        }
+        self.inner.store.set_offers(&account, &offers).await?;
+        Ok(Response::ok())
+    }
+
+    /// Sets which of an owner's invite links are open, and says who is waiting at them.
+    async fn album_doors(&self, account: AccountId, open: Vec<AlbumDoor>) -> Result<Response> {
+        if open.len() > MAX_DOORS {
+            return Ok(Response::err("too many album invite links"));
+        }
+        let _one = self.inner.albums.lock().await;
+        let was = self.inner.store.doors(&account).await?;
+        let mut d = was.clone();
+        d.open = open;
+        d.knocks.retain(|k| d.open.iter().any(|o| o.id == k.door));
+        if d != was {
+            self.inner.store.set_doors(&account, &d).await?;
+        }
+        Ok(Response { knocks: d.knocks, ..Response::ok() })
+    }
+
+    /// Someone with an invite link asks to be let in. Any account may, so everything here is
+    /// bounded, and a door that is not open answers as one that never was.
+    async fn album_knock(
+        &self,
+        cert: DeviceCert,
+        owner: AccountId,
+        door: ShareId,
+        sealed: Vec<u8>,
+    ) -> Result<Response> {
+        let closed = "this invite link is not open any more";
+        if sealed.len() > MAX_KNOCK {
+            return Ok(Response::err("malformed request"));
+        }
+        if !self.inner.owners.read().await.contains(&owner) {
+            return Ok(Response::err(closed));
+        }
+        let _one = self.inner.albums.lock().await;
+        let mut d = self.inner.store.doors(&owner).await?;
+        let now = now_ms();
+        if !d.open.iter().any(|o| o.id == door && now < o.until_ms) {
+            return Ok(Response::err(closed));
+        }
+        let who = cert.account.id;
+        d.knocks.retain(|k| k.door != door || k.cert.account.id != who);
+        if d.knocks.len() >= MAX_KNOCKS {
+            return Ok(Response::err("too many people are waiting to be let in; try again later"));
+        }
+        d.knocks.push(AlbumKnock { door, cert, sealed, at_ms: now });
+        self.inner.store.set_doors(&owner, &d).await?;
+        info!(owner = %owner.short(), account = %who.short(), door = %door.short(), "asked to join an album");
+        Ok(Response::ok())
+    }
+
+    async fn album_answered(
+        &self,
+        owner: AccountId,
+        door: ShareId,
+        who: AccountId,
+        cert: Option<Box<DeviceCert>>,
+    ) -> Result<Response> {
+        if let Some(c) = &cert {
+            if c.account.id != who || !c.verify_for(&c.device) {
+                return Ok(Response::err("certificate does not verify"));
+            }
+            self.inner.store.set_cert(c).await?;
+        }
+        let _one = self.inner.albums.lock().await;
+        let mut d = self.inner.store.doors(&owner).await?;
+        let n = d.knocks.len();
+        d.knocks.retain(|k| k.door != door || k.cert.account.id != who);
+        if d.knocks.len() != n {
+            self.inner.store.set_doors(&owner, &d).await?;
+        }
+        Ok(Response::ok())
+    }
+
+    /// The offers this node's owners have left for `account`.
+    async fn offers_for(&self, account: &AccountId) -> Result<Vec<AlbumOffer>> {
+        let owners = self.inner.owners.read().await.clone();
+        let mut out = Vec::new();
+        for o in owners {
+            out.extend(self.inner.store.offers(&o).await?.into_iter().filter(|x| x.to == *account));
+        }
+        // Each is about 6 KB: the header's limit is near 170.
+        out.truncate(150);
+        Ok(out)
+    }
+
+    async fn album_get(
+        &self,
+        reader: AccountId,
+        send: &mut SendStream,
+        account: AccountId,
+        id: ShareId,
+        have: Option<i64>,
+    ) -> Result<()> {
+        let feed = match self.inner.store.feed(&account, &id).await? {
+            Some(f) if !self.is_revoked(&account, &id).await => f,
+            _ => return reply(send, &Response::ok()).await,
+        };
+        if reader != account && !feed.readers.contains(&reader) {
+            // The same answer as for no feed: an outsider learns nothing.
+            return reply(send, &Response::ok()).await;
+        }
+        let body = if have == Some(feed.seq) { None } else { self.inner.store.feed_body(&feed).await? };
+        let len = body.as_ref().map(|b| b.len() as u64);
+        write_header(send, &Response { feed: Some(Box::new(feed)), len, ..Response::ok() }).await?;
+        if let Some(b) = body {
+            send.write_all(&b).await?;
+        }
+        send.finish()?;
+        Ok(())
     }
 
     /// Serves an object under a grant presented on this connection, if it is still good.
@@ -474,7 +728,7 @@ impl Node {
         {
             let mut served = self.inner.served.lock().await;
             let used = served.entry((p.account, share)).or_default();
-            if *used + body.len() as u64 > p.max_bytes {
+            if used.saturating_add(body.len() as u64) > p.max_bytes {
                 return reply(send, &Response::err("the share's byte budget here is spent")).await;
             }
             *used += body.len() as u64;
@@ -499,8 +753,15 @@ impl Node {
         match &req {
             Request::Auth { cert } => {
                 let resp = if cert.verify_for(who) {
-                    session.lock().await.account = Some(cert.account.id);
+                    {
+                        let mut s = session.lock().await;
+                        s.account = Some(cert.account.id);
+                        s.cert = Some(cert.clone());
+                    }
                     debug!(%who, account = %cert.account.id.short(), "authenticated");
+                    if let Err(e) = self.remember_cert(cert).await {
+                        warn!("keep a certificate: {e:#}");
+                    }
                     Response::ok()
                 } else {
                     warn!(%who, "a certificate that does not verify for this connection");
@@ -514,7 +775,11 @@ impl Node {
                     .await;
             }
             Request::ShareGrant { grant } => {
-                let resp = self.present(who, session, grant).await;
+                let resp = self.present(who, session, grant, None).await;
+                return reply(send, &resp).await;
+            }
+            Request::ShareGrantDirect { grant, permit, pass } => {
+                let resp = self.present(who, session, grant, Some((permit, pass))).await;
                 return reply(send, &resp).await;
             }
             Request::GetShared { share, id } => return self.get_shared(session, send, *share, *id).await,
@@ -527,13 +792,48 @@ impl Node {
         let Some(account) = session.lock().await.account else {
             return reply(send, &Response::err("authenticate first")).await;
         };
+        // For any account: what a feed or an offer says about it decides.
+        match &req {
+            Request::AlbumGet { account: whose, id, have } => {
+                return self.album_get(account, send, *whose, *id, *have).await;
+            }
+            Request::AlbumOffers => {
+                // It may have connected before it was granted space here, when its certificate
+                // wasn't kept; without that the owner has no key to seal an offer to.
+                let cert = session.lock().await.cert.clone();
+                if let Some(cert) = cert
+                    && let Err(e) = self.remember_cert(&cert).await
+                {
+                    warn!("keep a certificate: {e:#}");
+                }
+                let offers = self.offers_for(&account).await?;
+                return reply(send, &Response { offers, ..Response::ok() }).await;
+            }
+            Request::AlbumKnock { owner, door, sealed } => {
+                let Some(cert) = session.lock().await.cert.clone() else {
+                    return reply(send, &Response::err("authenticate first")).await;
+                };
+                let resp = self.album_knock(*cert, *owner, *door, sealed.clone()).await?;
+                return reply(send, &resp).await;
+            }
+            Request::AlbumGrant { grant } => {
+                let resp = self.present_album(account, session, grant).await;
+                return reply(send, &resp).await;
+            }
+            _ => {}
+        }
         let (role, quota) = self.role(&account).await;
 
         let resp = match req {
             Request::Auth { .. }
             | Request::Info
             | Request::ShareGrant { .. }
+            | Request::ShareGrantDirect { .. }
             | Request::GetShared { .. }
+            | Request::AlbumGet { .. }
+            | Request::AlbumOffers
+            | Request::AlbumKnock { .. }
+            | Request::AlbumGrant { .. }
             | Request::ShareStatus { .. } => unreachable!(),
             Request::Claim { code } => {
                 if !constant_time_eq(code.as_bytes(), self.inner.claim_code.as_bytes()) {
@@ -578,9 +878,42 @@ impl Node {
             }
             _ if role == Role::None => Response::err("this node has not granted your account any space"),
             Request::RevokeShare { share } => {
-                self.record_revoked(account, share).await?;
+                self.record_revoked(account, share, MAX_GRANT_MS).await?;
                 info!(account = %account.short(), share = %share.short(), "share stopped");
                 Response::ok()
+            }
+            Request::AlbumPut { .. }
+            | Request::AlbumOffer { .. }
+            | Request::AlbumEnd { .. }
+            | Request::AlbumDoors { .. }
+            | Request::AlbumAnswered { .. }
+            | Request::AccountCert { .. }
+                if role != Role::Owner =>
+            {
+                Response::err("only an owner keeps shared albums here")
+            }
+            Request::AlbumPut { feed, len } => {
+                if len > MAX_OBJECT {
+                    Response::err(format!("an album feed of {len} bytes exceeds {MAX_OBJECT}"))
+                } else {
+                    let body = read_body(recv, len).await?;
+                    self.album_put(account, *feed, body).await?
+                }
+            }
+            Request::AlbumOffer { album, offers } => self.album_offer(account, &album, offers).await?,
+            Request::AlbumEnd { id } => {
+                self.record_revoked(account, id, MAX_ALBUM_GRANT_MS).await?;
+                let _one = self.inner.albums.lock().await;
+                store.delete_feed(&account, &id).await?;
+                info!(account = %account.short(), feed = %id.short(), "album feed ended");
+                Response::ok()
+            }
+            Request::AlbumDoors { doors } => self.album_doors(account, doors).await?,
+            Request::AlbumAnswered { door, account: who, cert } => {
+                self.album_answered(account, door, who, cert).await?
+            }
+            Request::AccountCert { account: whose } => {
+                Response { cert: store.cert(&whose).await?.map(Box::new), ..Response::ok() }
             }
             Request::ShareLive { share, until_ms } => {
                 if role != Role::Owner {
@@ -780,7 +1113,10 @@ mod tests {
         use iroh::{Endpoint, EndpointAddr};
         use std::time::Duration;
         use ursa_core::ObjectId;
-        use ursa_core::account::{Account, DeviceCert};
+        use ursa_core::account::{Account, AccountId, DeviceCert};
+        use ursa_core::albums::{
+            AlbumFeed, AlbumGrant, AlbumGrantBody, AlbumKey, AlbumOffer, AlbumRole, OfferBody, feed_id,
+        };
 
         use ursa_core::head::NodeRef;
         use ursa_core::share::{GrantBody, ShareGrant, ShareId, ShareSecret};
@@ -881,6 +1217,147 @@ mod tests {
         async fn refused<T: std::fmt::Debug>(r: anyhow::Result<T>, why: &str) {
             let e = format!("{:#}", r.expect_err(why));
             assert!(e.contains(why), "expected {why:?}, got {e:?}");
+        }
+
+        /// A device of `who`'s, connected and authenticated; its endpoint must outlive the client.
+        async fn device_of(w: &World, who: &Account) -> (Endpoint, NodeClient) {
+            let ep = endpoint().await;
+            let cert = DeviceCert::issue(who, &ep.id().to_string(), "test", "test", now_ms());
+            let c = NodeClient::connect(&ep, w.addr.clone(), &cert).await.unwrap();
+            (ep, c)
+        }
+
+        fn album_grant(w: &World, feed: ShareId, readers: Vec<AccountId>, rev: i64, ids: Vec<ObjectId>) -> AlbumGrant {
+            let now = now_ms();
+            let body = AlbumGrantBody {
+                v: 0,
+                feed,
+                account: w.owner.public().clone(),
+                node: w.node_id.clone(),
+                readers,
+                home: w.home.clone(),
+                not_before_ms: now - 60_000,
+                expires_ms: now + 3_600_000,
+                rev,
+                ids,
+            };
+            AlbumGrant::issue(&w.owner, body)
+        }
+
+        #[tokio::test]
+        async fn an_album_is_for_its_readers_only_and_ends_at_once() {
+            let w = world().await;
+            let (reader, outsider) = (Account::generate(), Account::generate());
+            let ((_re, r), (_oe, o)) = (device_of(&w, &reader).await, device_of(&w, &outsider).await);
+            let feed = feed_id(&ShareId([7; 32]), &w.owner.id());
+            let body = b"sealed".to_vec();
+            w.device.share_live(feed, now_ms() + 3_600_000).await.unwrap();
+            let f = AlbumFeed::issue(&w.owner, feed, 5, vec![reader.id()], &body);
+            w.device.album_put(&f, &body).await.unwrap();
+            assert!(w.device.album_put(&f, &body).await.is_err(), "not over one as new");
+            assert!(r.album_put(&f, &body).await.is_err(), "nor by anyone else");
+
+            let me = w.owner.id();
+            assert_eq!(r.album_get(me, feed, None).await.unwrap(), Some((f.clone(), Some(body))));
+            assert_eq!(r.album_get(me, feed, Some(5)).await.unwrap(), Some((f, None)), "nothing new");
+            assert_eq!(o.album_get(me, feed, None).await.unwrap(), None, "an outsider is told of no such feed");
+
+            // Two parts of one publishing add up; a later one replaces them.
+            let (x, y, z) = (b"x".to_vec(), b"y".to_vec(), b"z".to_vec());
+            for b in [&x, &y, &z] {
+                w.device.put(ObjectId::of(b), b).await.unwrap();
+            }
+            let ids = |b: &Vec<u8>| vec![ObjectId::of(b)];
+            r.album_grant(&album_grant(&w, feed, vec![reader.id()], 1, ids(&x))).await.unwrap();
+            r.album_grant(&album_grant(&w, feed, vec![reader.id()], 1, ids(&y))).await.unwrap();
+            assert_eq!(r.get_shared(feed, ObjectId::of(&x)).await.unwrap(), x);
+            assert_eq!(r.get_shared(feed, ObjectId::of(&y)).await.unwrap(), y);
+            assert!(r.get_shared(feed, ObjectId::of(&z)).await.is_err(), "not in the album");
+            r.album_grant(&album_grant(&w, feed, vec![reader.id()], 2, ids(&y))).await.unwrap();
+            assert!(r.get_shared(feed, ObjectId::of(&x)).await.is_err(), "taken out since");
+            let theirs = album_grant(&w, feed, vec![reader.id()], 2, ids(&y));
+            assert!(o.album_grant(&theirs).await.is_err(), "a stolen grant is useless");
+
+            w.device.album_end(feed).await.unwrap();
+            assert!(r.get_shared(feed, ObjectId::of(&y)).await.is_err(), "ended for a connection already open");
+            assert_eq!(r.album_get(me, feed, None).await.unwrap(), None);
+            assert!(r.album_grant(&theirs).await.is_err());
+            assert!(w.device.share_live(feed, now_ms() + 1000).await.is_err(), "for good");
+        }
+
+        #[tokio::test]
+        async fn album_offers_and_certificates_reach_whom_they_should() {
+            let w = world().await;
+            let (friend, other, early) = (Account::generate(), Account::generate(), Account::generate());
+            w.device.grant(friend.id(), 1000).await.unwrap();
+            assert_eq!(w.device.account_cert(friend.id()).await.unwrap(), None, "not seen yet");
+            let ((_fe, f), (_oe, o)) = (device_of(&w, &friend).await, device_of(&w, &other).await);
+            // Connected before it was granted anything: kept when it next asks for offers.
+            let (_ee, e) = device_of(&w, &early).await;
+            w.device.grant(early.id(), 1000).await.unwrap();
+            assert_eq!(w.device.account_cert(early.id()).await.unwrap(), None);
+            assert!(e.album_offers().await.unwrap().is_empty());
+            assert!(w.device.account_cert(early.id()).await.unwrap().is_some());
+            let cert = w.device.account_cert(friend.id()).await.unwrap().expect("kept when it connected");
+            assert_eq!(&cert.account, friend.public());
+            assert!(o.album_offers().await.unwrap().is_empty());
+            assert_eq!(w.device.account_cert(other.id()).await.unwrap(), None, "strangers are not kept");
+            assert!(f.account_cert(other.id()).await.is_err(), "for the owner to ask");
+
+            let body = OfferBody {
+                key: AlbumKey::generate(),
+                role: AlbumRole::Viewer,
+                name: "Trip".into(),
+                changed_ms: 1,
+                since_ms: 1,
+            };
+            let album = "a1".to_string();
+            let offer = AlbumOffer::issue(&w.owner, &album, friend.public(), &body).unwrap();
+            assert!(f.album_offer(&album, vec![offer.clone()]).await.is_err(), "only an owner offers here");
+            w.device.album_offer(&album, vec![offer.clone()]).await.unwrap();
+            assert_eq!(f.album_offers().await.unwrap(), vec![offer]);
+            assert!(o.album_offers().await.unwrap().is_empty());
+            w.device.album_offer(&album, vec![]).await.unwrap();
+            assert!(f.album_offers().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn strangers_knock_only_at_open_doors() {
+            use ursa_core::albums::{AlbumDoor, MAX_KNOCK};
+            let w = world().await;
+            let (ann, ben) = (Account::generate(), Account::generate());
+            let ((_ae, a), (_be, b)) = (device_of(&w, &ann).await, device_of(&w, &ben).await);
+            let (owner, door, shut) = (w.owner.id(), ShareId([7; 32]), ShareId([8; 32]));
+            let until_ms = now_ms() + 60_000;
+            assert!(a.album_knock(owner, door, vec![1]).await.is_err(), "nothing is open yet");
+            assert!(a.album_doors(vec![]).await.is_err(), "for the owner to say");
+            let open = vec![AlbumDoor { id: door, until_ms }, AlbumDoor { id: shut, until_ms: now_ms() - 1 }];
+            assert!(w.device.album_doors(open.clone()).await.unwrap().is_empty());
+
+            a.album_knock(owner, door, vec![1]).await.unwrap();
+            a.album_knock(owner, door, vec![2]).await.unwrap();
+            b.album_knock(owner, door, vec![3]).await.unwrap();
+            assert!(b.album_knock(owner, shut, vec![3]).await.is_err(), "it has expired");
+            assert!(b.album_knock(ben.id(), door, vec![3]).await.is_err(), "he owns nothing here");
+            assert!(b.album_knock(owner, door, vec![0; MAX_KNOCK + 1]).await.is_err(), "too much");
+
+            let mut at: Vec<_> = w.device.album_doors(open.clone()).await.unwrap();
+            at.sort_by_key(|k| k.sealed.clone());
+            let seen: Vec<_> = at.iter().map(|k| (k.cert.account.id, k.sealed.clone())).collect();
+            assert_eq!(seen, [(ann.id(), vec![2]), (ben.id(), vec![3])], "the last from each");
+
+            // Let in: her keys are kept. Turned down: his are not.
+            assert!(b.album_answered(door, ann.id(), None).await.is_err(), "not for him to say");
+            w.device.album_answered(door, ann.id(), Some(&at[0].cert)).await.unwrap();
+            w.device.album_answered(door, ben.id(), None).await.unwrap();
+            assert!(w.device.album_doors(open).await.unwrap().is_empty());
+            assert_eq!(&w.device.account_cert(ann.id()).await.unwrap().unwrap().account, ann.public());
+            assert!(w.device.account_cert(ben.id()).await.unwrap().is_none());
+
+            // Closing a door drops who was at it.
+            b.album_knock(owner, door, vec![3]).await.unwrap();
+            assert!(w.device.album_doors(vec![]).await.unwrap().is_empty());
+            assert!(b.album_knock(owner, door, vec![3]).await.is_err());
         }
 
         #[tokio::test]

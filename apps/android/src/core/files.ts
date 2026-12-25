@@ -1,10 +1,12 @@
 import * as Sharing from 'expo-sharing';
 import { type LibraryItem, Ursa, withProgress } from 'ursa-core';
 
+import { fetchUri } from './borrowed';
+
 /** Downloads a file into the cache (once per file) and returns its file:// URI. */
 export function fetchFile(item: LibraryItem, onProgress?: (fraction: number) => void): Promise<string> {
   return withProgress(
-    (task) => Ursa.download(item.fileId, item.name, task),
+    (task) => fetchUri(item.fileId, item.name, task),
     (done, total) => onProgress?.(total > 0 ? done / total : 0),
   );
 }

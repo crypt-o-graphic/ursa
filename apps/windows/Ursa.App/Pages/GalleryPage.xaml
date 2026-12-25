@@ -53,6 +53,11 @@
                         <FontIcon Glyph="&#xE72D;" />
                     </AppBarButton.Icon>
                 </AppBarButton>
+                <AppBarButton x:Name="AlbumButton" Label="Add to album" Click="OnAddToAlbum" IsEnabled="False">
+                    <AppBarButton.Icon>
+                        <FontIcon Glyph="&#xE93C;" />
+                    </AppBarButton.Icon>
+                </AppBarButton>
                 <AppBarButton x:Name="DeleteButton" Label="Delete" Click="OnDelete" IsEnabled="False">
                     <AppBarButton.Icon>
                         <FontIcon Glyph="&#xE74D;" />

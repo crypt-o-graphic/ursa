@@ -7,7 +7,7 @@ import { errorText, type ShareLinkInfo } from 'ursa-core';
 import { DEFAULT_EXPIRY_MS, EXPIRIES, MAX_USES, makeShare, shareGateway, shareTarget } from '@/core/shares';
 import { bytes, dateTime, plural } from '@/format';
 import { useTheme } from '@/theme';
-import { Button, Chip, Empty, Field, Group, ListRow, Notice, Page, SectionHeader, Switch, Txt } from '@/ui/kit';
+import { Button, Chip, Divider, Empty, Field, Group, ListRow, Notice, Page, SectionHeader, Switch, Txt } from '@/ui/kit';
 
 /** Makes a share link for what was picked (`setShareTarget`): files anyone can open in a browser. */
 export default function ShareLink() {
@@ -20,6 +20,7 @@ export default function ShareLink() {
   const [limit, setLimit] = useState(false);
   const [uses, setUses] = useState('1');
   const [passphrase, setPassphrase] = useState('');
+  const [direct, setDirect] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [made, setMade] = useState<ShareLinkInfo | null>(null);
@@ -120,6 +121,8 @@ export default function ShareLink() {
       const link = await makeShare({
         fileIds: target.fileIds,
         folderIds: target.folderIds,
+        albumIds: target.albumIds ?? [],
+        gatewayOnly: !direct,
         name: name.trim(),
         expiresInMs: expiry,
         uses: limit ? n : null,
@@ -137,7 +140,7 @@ export default function ShareLink() {
     <Page padded={false}>
       <View style={{ paddingHorizontal: 16 }}>
         <Txt color={c.onSurfaceVariant} style={{ marginVertical: 8 }}>
-          {target.label}: anyone with the link can open {target.fileIds.length + target.folderIds.length === 1 ? 'it' : 'them'} in a browser, without
+          {target.label}: anyone with the link can open {target.fileIds.length + target.folderIds.length + (target.albumIds?.length ?? 0) === 1 ? 'it' : 'them'} in a browser, without
           an Ursa account.
         </Txt>
         {noGateway ? (
@@ -164,6 +167,14 @@ export default function ShareLink() {
           subtitle={limit ? 'The link stops after this many opens' : 'Any number until it expires'}
           onPress={() => setLimit(!limit)}
           trailing={<Switch value={limit} onChange={setLimit} />}
+        />
+        <Divider inset={56} />
+        <ListRow
+          icon="bolt"
+          title="Direct downloads in Ursa"
+          subtitle={direct ? 'Faster in Ursa. Shows your account id and node addresses' : 'All through the gateway, which hides your account and nodes'}
+          onPress={() => setDirect(!direct)}
+          trailing={<Switch value={direct} onChange={setDirect} />}
         />
       </Group>
       <View style={{ paddingHorizontal: 16 }}>

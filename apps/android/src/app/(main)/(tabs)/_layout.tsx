@@ -17,6 +17,10 @@ export default function Tabs() {
         <NativeTabs.Trigger.Label>Photos</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon md="photo_library" />
       </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="albums">
+        <NativeTabs.Trigger.Label>Albums</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon md="photo_album" />
+      </NativeTabs.Trigger>
       <NativeTabs.Trigger name="files">
         <NativeTabs.Trigger.Label>Files</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon md="folder" />

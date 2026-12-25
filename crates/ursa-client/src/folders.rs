@@ -261,7 +261,13 @@ impl Session {
             }
             apply(&mut idx, std::slice::from_ref(e), now);
         }
+        let shows =
+            |e: &Edit| matches!(e, Edit::DeleteFolder { .. } | Edit::DeleteFile { .. } | Edit::RenameFile { .. });
+        let in_albums = edits.iter().any(shows);
         self.change_index(move |idx| apply(idx, &edits, now)).await?;
+        if in_albums {
+            self.republish_albums().await;
+        }
         Ok(created)
     }
 

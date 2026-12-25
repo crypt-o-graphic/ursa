@@ -99,6 +99,8 @@ export type ShareLinkInfo = {
   /** The device that made it. */
   madeOn: string;
   expired: boolean;
+  /** An Ursa app that opens it may download from the nodes themselves. */
+  direct: boolean;
 };
 
 /** What to share, and how. Folders bring everything in them, under their own names. */
@@ -111,6 +113,10 @@ export type ShareRequest = {
   expiresInMs: number;
   uses?: number | null;
   passphrase?: string | null;
+  /** Everything through the gateway, which hides the account and its nodes. */
+  gatewayOnly?: boolean;
+  /** This account's own files in each. */
+  albumIds?: string[];
 };
 
 /** Who heard that a link was stopped. It is gone from the account either way. */
@@ -140,6 +146,9 @@ type Events = {
   onLinkRequest(e: { name: string; platform: string; code: string }): void;
   onLinkConfirm(e: { code: string }): void;
 };
+
+/** What copying someone's files into the library did: how many it added, and had already. */
+export type Imported = { added: number; already: number };
 
 declare class UrsaCoreModule extends NativeModule<Events> {
   init(accountKey: string | null, relays: string[], relayToken: string | null): Promise<Status>;
@@ -204,6 +213,44 @@ declare class UrsaCoreModule extends NativeModule<Events> {
   share(request: ShareRequest): Promise<ShareLinkInfo>;
   /** Stops a share link everywhere it can, and forgets it. */
   stopShare(id: string): Promise<StopShareReport>;
+  /** Opens someone else's link, spending one of its opens (JSON: `OpenedLink`, or `needs_passphrase`). */
+  openLink(url: string, passphrase: string | null): Promise<string>;
+  closeLink(linkId: string): Promise<void>;
+  linkThumb(linkId: string, file: number): Promise<string>;
+  /** Downloads one of a link's files into the cache (once); its file:// URI. */
+  downloadLinkFile(linkId: string, file: number, name: string, task: string): Promise<string>;
+  /** Copies files of a link into the library, in `dir` (null: the top), but for those it has. */
+  importLink(linkId: string, files: number[], dir: string | null, task: string): Promise<Imported>;
+  /** The albums (JSON, see `src/core/albums.ts`). */
+  albums(): Promise<string>;
+  album(albumId: string): Promise<string>;
+  /** Brings shared albums up to date with what others changed (JSON: invites, ended, problems). */
+  syncAlbums(): Promise<string>;
+  createAlbum(name: string, fileIds: string[]): Promise<string>;
+  renameAlbum(albumId: string, name: string): Promise<void>;
+  deleteAlbum(albumId: string): Promise<void>;
+  setAlbumCover(albumId: string, fileId: string | null): Promise<void>;
+  addToAlbum(albumId: string, fileIds: string[]): Promise<void>;
+  removeFromAlbum(albumId: string, fileIds: string[]): Promise<void>;
+  /** Replaces who is in it: JSON `[{account, role}]`, all of them friends. */
+  setAlbumMembers(albumId: string, membersJson: string): Promise<void>;
+  joinAlbum(albumId: string): Promise<void>;
+  leaveAlbum(albumId: string): Promise<void>;
+  albumThumb(albumId: string, key: string): Promise<string>;
+  downloadAlbumFile(albumId: string, key: string, name: string, task: string): Promise<string>;
+  importAlbum(albumId: string, keys: string[], dir: string | null, task: string): Promise<Imported>;
+  /** Makes an invite link to an album (JSON: `AlbumLink`), for people who aren't friends; `uses` null: any number. */
+  createAlbumLink(albumId: string, role: string, expiresInMs: number, uses: number | null, approve: boolean): Promise<string>;
+  /** An album's invite links, newest first (JSON). */
+  albumLinks(albumId: string): Promise<string>;
+  stopAlbumLink(linkId: string): Promise<void>;
+  /** Lets someone who asked to join in, or turns them down. */
+  answerAlbumRequest(albumId: string, account: string, accept: boolean): Promise<void>;
+  /** What an `ursa-album:` link is to, without using it (JSON: `InvitePeek`). */
+  peekAlbumLink(link: string): Promise<string>;
+  /** Uses one: asks to be let in (JSON: `InvitePeek`). */
+  askForAlbum(link: string): Promise<string>;
+  cancelAlbumAsk(id: string): Promise<void>;
   /** The gateway new links are made with; null: none is set up. */
   shareGateway(): Promise<string | null>;
   /** Sets the gateway for new links, after checking it answers; null: the built-in one. */

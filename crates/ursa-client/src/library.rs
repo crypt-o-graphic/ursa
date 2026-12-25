@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 use ursa_core::ObjectId;
 use ursa_core::chunk;
-use ursa_core::crypto::{open_chunk, seal_chunk};
-use ursa_core::head::{IndexEntry, LibraryIndex};
+use ursa_core::coding::Code;
+use ursa_core::crypto::{SealedChunk, open_chunk, seal_chunk};
+use ursa_core::head::{IndexEntry, LibraryIndex, NodeRef};
 use ursa_core::manifest::{self, ChunkRef, FileManifest, ShardSet, StoredRef};
 
 use crate::objects::codes_for;
@@ -20,7 +21,7 @@ use crate::stats::{Stage, Stats, mb, rate};
 use crate::{Session, now_ms};
 
 /// Chunks in flight per upload or download.
-const IN_FLIGHT: usize = 4;
+pub(crate) const IN_FLIGHT: usize = 4;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UploadMeta {
@@ -84,6 +85,20 @@ impl Item {
     }
 }
 
+/// A file about to be stored: everything in its manifest but the chunks.
+pub(crate) struct NewFile {
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub created_ms: i64,
+    pub modified_ms: i64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dir: Option<String>,
+    /// Someone else's file it is a copy of ([`ursa_core::share::SharedFile::mark`]).
+    pub from: Option<ObjectId>,
+}
+
 /// What repair did.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepairReport {
@@ -100,11 +115,15 @@ pub(crate) struct Staged {
     added_ms: i64,
     at: ShardSet,
     dir: Option<String>,
+    from: Option<ObjectId>,
 }
 
 impl Staged {
     fn apply(&self, idx: &mut LibraryIndex) {
         idx.add(self.id, self.added_ms, Some(self.at.clone()));
+        if let (Some(from), Some(e)) = (self.from, idx.entries.get_mut(&self.id)) {
+            e.from.insert(from);
+        }
         if self.dir.is_some()
             && let Some(e) = idx.entries.get_mut(&self.id)
             && e.placed_ms == 0
@@ -361,6 +380,11 @@ impl Session {
                 .unwrap_or_else(now_ms)
         });
 
+        let thumb = match &meta.thumb_path {
+            Some(p) => Some(tokio::fs::read(p).await.with_context(|| format!("read thumbnail {}", p.display()))?),
+            None => None,
+        };
+
         // Chunk and seal on a blocking thread; code and place on the network side.
         let (tx, mut rx) = tokio::sync::mpsc::channel(IN_FLIGHT);
         let account = self.account.clone();
@@ -373,45 +397,85 @@ impl Session {
             loop {
                 let t = std::time::Instant::now();
                 let Some(piece) = pieces.next() else { break };
-                let sealed = seal_chunk(account.root(), &piece?);
+                let sealed = piece.map(|p| seal_chunk(account.root(), &p)).map_err(anyhow::Error::from);
                 sealing += t.elapsed();
-                if tx.blocking_send(sealed).is_err() {
+                let failed = sealed.is_err();
+                if tx.blocking_send(sealed).is_err() || failed {
                     break;
                 }
             }
             Ok(sealing)
         });
+        let sealed = stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let new = NewFile {
+            name,
+            size: total,
+            mime: meta.mime.clone().unwrap_or_else(|| "application/octet-stream".into()),
+            created_ms: meta.created_ms.unwrap_or(modified_ms),
+            modified_ms,
+            width: meta.width,
+            height: meta.height,
+            dir: meta.dir.clone(),
+            from: None,
+        };
+        // Opening the file can fail before anything is sent: an empty stream is not an empty file.
+        let sealed = sealed.chain(
+            stream::once(
+                async move {
+                    reader.await.map_err(anyhow::Error::from).and_then(|r| r).map(|took| {
+                        Stats::stage("read+seal", took);
+                        None
+                    })
+                }
+                .boxed(),
+            )
+            .filter_map(|r: Result<Option<SealedChunk>>| async move { r.transpose() }),
+        );
+        self.store_file(new, sealed, thumb, &writable, (big, small), progress).await
+    }
+
+    /// Stores a new file from its sealed chunks, then its thumbnail and manifest, and stages its
+    /// index entry. Every way a file gets into the library ends here.
+    pub(crate) async fn store_file(
+        &self,
+        new: NewFile,
+        sealed: impl Stream<Item = Result<SealedChunk>>,
+        thumb: Option<Vec<u8>>,
+        writable: &[NodeRef],
+        (big, small): (Code, Code),
+        progress: impl Fn(u64, u64),
+    ) -> Result<Item> {
+        let total = new.size;
         let rotate = rand_usize();
         let mut done = 0u64;
         progress(0, total);
         let mut chunks = Vec::new();
         let placing = Stage::start("place");
-        let mut uploads = stream::poll_fn(move |cx| rx.poll_recv(cx))
-            .enumerate()
-            .map(|(i, s)| {
-                let writable = &writable;
-                async move {
-                    let set = self.store_object(&s.ciphertext, big, writable, rotate + i).await?;
-                    Ok::<_, anyhow::Error>(ChunkRef { id: s.id, key: s.key, len: s.plain_len, shards: Some(set) })
-                }
-            })
-            .buffered(IN_FLIGHT);
-        while let Some(c) = uploads.next().await {
-            let c = c?;
-            done += c.len;
-            progress(done, total);
-            chunks.push(c);
+        {
+            let mut uploads = std::pin::pin!(
+                sealed
+                    .enumerate()
+                    .map(|(i, s)| async move {
+                        let s = s?;
+                        let set = self.store_object(&s.ciphertext, big, writable, rotate + i).await?;
+                        Ok::<_, anyhow::Error>(ChunkRef { id: s.id, key: s.key, len: s.plain_len, shards: Some(set) })
+                    })
+                    .buffered(IN_FLIGHT)
+            );
+            while let Some(c) = uploads.next().await {
+                let c = c?;
+                done += c.len;
+                progress(done, total);
+                chunks.push(c);
+            }
         }
-        drop(uploads);
         drop(placing);
-        Stats::stage("read+seal", reader.await??);
 
         let thumb_stage = Stage::start("thumb");
-        let thumb = match &meta.thumb_path {
-            Some(p) => {
-                let bytes = tokio::fs::read(p).await.with_context(|| format!("read thumbnail {}", p.display()))?;
+        let thumb = match thumb {
+            Some(bytes) => {
                 let s = seal_chunk(self.account.root(), &bytes);
-                let set = self.store_object(&s.ciphertext, small, &writable, rotate).await?;
+                let set = self.store_object(&s.ciphertext, small, writable, rotate).await?;
                 let _ = tokio::fs::write(self.thumb_cache(&s.id), &bytes).await;
                 Some(ChunkRef { id: s.id, key: s.key, len: s.plain_len, shards: Some(set) })
             }
@@ -421,27 +485,28 @@ impl Session {
         let _manifest = Stage::start("manifest");
         let m = FileManifest {
             v: manifest::VERSION,
-            name,
+            name: new.name,
             size: total,
-            mime: meta.mime.clone().unwrap_or_else(|| "application/octet-stream".into()),
-            created_ms: meta.created_ms.unwrap_or(modified_ms),
-            modified_ms,
+            mime: new.mime,
+            created_ms: new.created_ms,
+            modified_ms: new.modified_ms,
             added_ms: now_ms(),
-            width: meta.width,
-            height: meta.height,
+            width: new.width,
+            height: new.height,
             chunks,
             thumb,
         };
         let (id, sealed) = manifest::seal(self.account.root(), &m);
-        let at = self.store_object(&sealed, small, &writable, rotate).await?;
+        let at = self.store_object(&sealed, small, writable, rotate).await?;
         self.pending.lock().expect("pending uploads").push(Staged {
             id,
             added_ms: m.added_ms,
             at,
-            dir: meta.dir.clone(),
+            dir: new.dir.clone(),
+            from: new.from,
         });
         progress(total, total);
-        Ok(Item { dir: meta.dir.clone(), ..Item::of(&id, &m) })
+        Ok(Item { dir: new.dir, ..Item::of(&id, &m) })
     }
 
     /// A live file's manifest: its size and chunks, for reading parts of it.
@@ -456,7 +521,7 @@ impl Session {
         open_chunk(&c.id, &c.key, &ct).map_err(|e| anyhow!("{e}"))
     }
 
-    fn thumb_cache(&self, chunk: &ObjectId) -> PathBuf {
+    pub(crate) fn thumb_cache(&self, chunk: &ObjectId) -> PathBuf {
         self.device.data_dir.join("cache").join("thumbs").join(format!("{}.jpg", chunk.to_hex()))
     }
 
@@ -509,46 +574,17 @@ impl Session {
             let _t = Stage::start("manifest");
             self.entry(file_id).await?
         };
-        let tmp = out_path.with_file_name(format!(
-            "{}.ursa-part",
-            out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        ));
-        let mut file = tokio::fs::File::create(&tmp).await.with_context(|| format!("create {}", tmp.display()))?;
-        let total = m.size;
-        let mut done = 0u64;
-        progress(0, total);
         let fetching = Stage::start("fetch");
-        let result: Result<()> = async {
-            let mut pieces = stream::iter(m.chunks.clone())
-                .map(|c| async move {
-                    let set = c.shards.as_ref().context("chunk has no shards (a 0.1 library)")?;
-                    let ct = self.fetch_object(&c.id, set).await?;
-                    open_chunk(&c.id, &c.key, &ct).map_err(|e| anyhow!("{e}"))
-                })
-                .buffered(IN_FLIGHT);
-            while let Some(plain) = pieces.try_next().await? {
-                file.write_all(&plain).await?;
-                done += plain.len() as u64;
-                progress(done, total);
-            }
-            file.flush().await?;
-            file.sync_all().await?;
-            Ok(())
-        }
-        .await;
+        let pieces = stream::iter(m.chunks.clone())
+            .map(|c| async move {
+                let set = c.shards.as_ref().context("chunk has no shards (a 0.1 library)")?;
+                let ct = self.fetch_object(&c.id, set).await?;
+                open_chunk(&c.id, &c.key, &ct).map_err(|e| anyhow!("{e}"))
+            })
+            .buffered(IN_FLIGHT);
+        write_file(out_path, m.size, pieces, progress).await?;
         drop(fetching);
-        drop(file);
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        if done != total {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("got {done} of {total} bytes");
-        }
-        let _ = tokio::fs::remove_file(out_path).await;
-        tokio::fs::rename(&tmp, out_path).await?;
-        Ok(total)
+        Ok(m.size)
     }
 
     /// Removes a file from the library. Its shards stay until compaction exists.
@@ -571,7 +607,9 @@ impl Session {
                 idx.delete(*id);
             }
         })
-        .await
+        .await?;
+        self.republish_albums().await;
+        Ok(())
     }
 
     /// Checks every object of every file, rebuilds missing shards onto live nodes, rewrites the
@@ -647,9 +685,50 @@ impl Session {
         }
         // Bring every node in the pool up to the current head.
         self.update(|_| {}).await?;
+        self.republish_albums().await;
         info!(?report, "repair finished");
         Ok(report)
     }
+}
+
+/// Writes a file of `total` bytes from its pieces, beside `out_path` and then into place, so a
+/// download that stops part-way leaves nothing under the file's name.
+pub(crate) async fn write_file(
+    out_path: &Path,
+    total: u64,
+    pieces: impl Stream<Item = Result<Vec<u8>>>,
+    progress: impl Fn(u64, u64),
+) -> Result<()> {
+    let tmp = out_path.with_file_name(format!(
+        "{}.ursa-part",
+        out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    let mut file = tokio::fs::File::create(&tmp).await.with_context(|| format!("create {}", tmp.display()))?;
+    let mut done = 0u64;
+    progress(0, total);
+    let mut result: Result<()> = async {
+        let mut pieces = std::pin::pin!(pieces);
+        while let Some(plain) = pieces.try_next().await? {
+            file.write_all(&plain).await?;
+            done += plain.len() as u64;
+            progress(done, total);
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if result.is_ok() && done != total {
+        result = Err(anyhow!("got {done} of {total} bytes"));
+    }
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    let _ = tokio::fs::remove_file(out_path).await;
+    tokio::fs::rename(&tmp, out_path).await?;
+    Ok(())
 }
 
 pub(crate) fn rand_usize() -> usize {

@@ -6,9 +6,12 @@ import { Alert, FlatList, Modal, Pressable, StyleSheet, useWindowDimensions, Vie
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { errorText, type LibraryItem } from 'ursa-core';
 
+import { viewing } from '@/core/albums';
+import { borrowed } from '@/core/borrowed';
 import { fetchFile, openFile, saveFile, shareFile } from '@/core/files';
 import { remove, useLibrary } from '@/core/library';
 import { setShareTarget } from '@/core/shares';
+import { useStore } from '@/core/state';
 import { useThumb } from '@/core/thumbs';
 import { bytes, dateTime, isMedia } from '@/format';
 import { useTheme } from '@/theme';
@@ -20,8 +23,10 @@ import { Icon, IconButton, Loading, Progress, Txt } from '@/ui/kit';
  * open does not swap the photo under the person's finger.
  */
 export default function Viewer() {
-  const { id } = useLocalSearchParams<{ id: string }>();
-  const items = useLibrary((s) => s.items);
+  const { id, from } = useLocalSearchParams<{ id: string; from?: string }>();
+  const own = useLibrary((s) => s.items);
+  const others = useStore(viewing, (s) => s.items);
+  const items = from === 'borrowed' ? others : own;
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const media = useMemo(() => items.filter((i) => isMedia(i.mime)), [items]);
@@ -87,38 +92,43 @@ export default function Viewer() {
             ) : (
               <>
                 <Action icon="share" label="Share" onPress={() => act(shareFile)} />
-                <Action
-                  icon="link"
-                  label="Link"
-                  onPress={() => {
-                    setShareTarget({ fileIds: [current.fileId], folderIds: [], label: current.name });
-                    router.push('/share');
-                  }}
-                />
+                {/* A link or a delete is for the account's own files, from its own library. */}
+                {from === 'borrowed' ? null : (
+                  <Action
+                    icon="link"
+                    label="Link"
+                    onPress={() => {
+                      setShareTarget({ fileIds: [current.fileId], folderIds: [], label: current.name });
+                      router.push('/share');
+                    }}
+                  />
+                )}
                 <Action icon="download" label="Save" onPress={() => act(saveFile)} />
                 {current.mime.startsWith('video/') ? <Action icon="play-arrow" label="Play" onPress={() => act(openFile)} /> : null}
-                <Action
-                  icon="delete-outline"
-                  label="Delete"
-                  onPress={() =>
-                    Alert.alert('Delete this photo?', 'It is removed from every device and node.', [
-                      { text: 'Cancel', style: 'cancel' },
-                      {
-                        text: 'Delete',
-                        style: 'destructive',
-                        onPress: async () => {
-                          try {
-                            await remove(current);
-                            if (media.length <= 1) router.back();
-                            else setCurrentId(media[index + 1]?.fileId ?? media[index - 1]?.fileId);
-                          } catch (e) {
-                            Alert.alert('Could not delete', errorText(e));
-                          }
+                {from === 'borrowed' ? null : (
+                  <Action
+                    icon="delete-outline"
+                    label="Delete"
+                    onPress={() =>
+                      Alert.alert('Delete this photo?', 'It is removed from every device and node.', [
+                        { text: 'Cancel', style: 'cancel' },
+                        {
+                          text: 'Delete',
+                          style: 'destructive',
+                          onPress: async () => {
+                            try {
+                              await remove(current);
+                              if (media.length <= 1) router.back();
+                              else setCurrentId(media[index + 1]?.fileId ?? media[index - 1]?.fileId);
+                            } catch (e) {
+                              Alert.alert('Could not delete', errorText(e));
+                            }
+                          },
                         },
-                      },
-                    ])
-                  }
-                />
+                      ])
+                    }
+                  />
+                )}
               </>
             )}
           </View>
@@ -200,7 +210,7 @@ function Details({ item, visible, onClose }: { item: LibraryItem; visible: boole
         </Txt>
         {row('calendar-today', dateTime(item.createdMs))}
         {row(item.mime.startsWith('video/') ? 'movie' : 'image', item.name, [bytes(item.size), item.width && item.height ? `${item.width} × ${item.height}` : null].filter(Boolean).join(' · '))}
-        {row('cloud-done', 'Backed up', `Added ${dateTime(item.addedMs)} · encrypted and spread across your pool`)}
+        {borrowed(item.fileId) ? null : row('cloud-done', 'Backed up', `Added ${dateTime(item.addedMs)} · encrypted and spread across your pool`)}
       </View>
     </Modal>
   );

@@ -510,6 +510,7 @@ impl Session {
             handled.extend(live);
             journal.remove(&handled);
         }
+        self.republish_albums().await;
         progress(total, total);
         info!(?report, "re-code finished");
         Ok(report)

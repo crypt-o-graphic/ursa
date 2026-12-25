@@ -1,5 +1,5 @@
 import * as Clipboard from 'expo-clipboard';
-import { useFocusEffect } from 'expo-router';
+import { router, Stack, useFocusEffect } from 'expo-router';
 import { Fragment, useCallback, useState } from 'react';
 import { Alert, RefreshControl, ScrollView, Share, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,7 +8,7 @@ import { errorText, type ShareLinkInfo } from 'ursa-core';
 import { listShares, stopShare } from '@/core/shares';
 import { bytes, plural, timeUntil } from '@/format';
 import { useTheme } from '@/theme';
-import { Divider, Empty, Group, ListRow, Loading, Notice, Sheet } from '@/ui/kit';
+import { Divider, Empty, Group, IconButton, ListRow, Loading, Notice, Sheet } from '@/ui/kit';
 
 /** The account's share links, from every device: what each holds, when it ends, and stopping it. */
 export default function Shares() {
@@ -68,6 +68,7 @@ export default function Shares() {
 
   return (
     <View style={{ flex: 1, backgroundColor: c.surface }}>
+      <Stack.Screen options={{ headerRight: () => <IconButton icon="add-link" label="Open a share link" onPress={() => router.push('/open-link')} /> }} />
       <ScrollView
         contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
         refreshControl={<RefreshControl refreshing={pulling} onRefresh={refresh} colors={[c.primary]} progressBackgroundColor={c.surfaceContainerHigh} />}
@@ -130,6 +131,7 @@ function describe(l: ShareLinkInfo): string {
     l.expired ? 'Expired' : `Expires ${timeUntil(l.expiresMs)}`,
     l.uses != null ? `Up to ${plural(l.uses, 'open')}` : null,
     l.passphrase ? 'Passphrase' : null,
+    l.direct ? 'Direct downloads' : null,
     `Made on ${l.madeOn}`,
   ]
     .filter(Boolean)

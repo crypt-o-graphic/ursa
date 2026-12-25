@@ -12,6 +12,10 @@
 //! The link reaches nothing else. The share manifest lists chunks as `{id, key, len}` with no
 //! shard sets or node ids; where the bytes live is in the [`ShareGrant`]s, which go to the
 //! gateway only, each naming one node and the one gateway endpoint that may present it.
+//!
+//! **Direct download** is the one exception, and the account's choice per link: a [`DirectPermit`]
+//! lets the gateway hand an Ursa app that opened the link the grants and a [`DirectPass`] for the
+//! app's own endpoint, so the bytes come from the nodes. That app learns the account id and nodes.
 
 use std::fmt;
 use std::str::FromStr;
@@ -237,6 +241,14 @@ pub struct SharedFile {
     pub size: u64,
     pub mime: String,
     pub modified_ms: i64,
+    /// When the photo was taken, and its size: what a library that saves the file needs to show
+    /// it where it belongs. Absent in links from before direct download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
     pub chunks: Vec<SharedChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<SharedChunk>,
@@ -268,9 +280,19 @@ impl SharedFile {
             size: m.size,
             mime: m.mime.clone(),
             modified_ms: m.modified_ms,
+            created_ms: Some(m.created_ms),
+            width: m.width,
+            height: m.height,
             chunks: m.chunks.iter().map(SharedChunk::from).collect(),
             thumb: m.thumb.as_ref().map(SharedChunk::from),
         }
+    }
+
+    /// Names what is in the file as its sharer keeps it: the same however often and under
+    /// whatever name they share it. `None` for an empty file.
+    pub fn mark(&self) -> Option<ObjectId> {
+        let ids: Vec<u8> = self.chunks.iter().flat_map(|c| c.id.0).collect();
+        (!ids.is_empty()).then(|| ObjectId::of(&ids))
     }
 }
 
@@ -421,6 +443,113 @@ impl ShareGrant {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Direct download: an Ursa app fetching from the nodes, once the gateway has opened the link
+
+const PERMIT_CONTEXT: &str = "ursa share direct permit v1";
+const PASS_CONTEXT: &[u8] = b"ursa share direct pass v1";
+/// The longest a pass may live. An app downloading for longer asks for another.
+pub const MAX_PASS_MS: i64 = 60 * 60 * 1000;
+
+/// "Whoever the gateway `audience` lets in may fetch this share from my nodes themselves", signed
+/// by the account. A separate object rather than a field of the grant or the registration: both
+/// are signed over their exact JSON, so a node or gateway that predates a new field would refuse
+/// them outright.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectPermit {
+    pub share: ShareId,
+    pub audience: String,
+    pub expires_ms: i64,
+    pub sig: HybridSig,
+}
+
+impl DirectPermit {
+    pub fn issue(account: &Account, share: ShareId, audience: &str, expires_ms: i64) -> Self {
+        let sig = account.sign(PERMIT_CONTEXT, &Self::message(&share, audience, expires_ms));
+        Self { share, audience: audience.to_string(), expires_ms, sig }
+    }
+
+    pub fn check(&self, account: &AccountPublic, share: &ShareId, audience: &str, now_ms: i64) -> bool {
+        self.share == *share
+            && self.audience.eq_ignore_ascii_case(audience)
+            && now_ms < self.expires_ms
+            && account.verify(PERMIT_CONTEXT, &Self::message(&self.share, &self.audience, self.expires_ms), &self.sig)
+    }
+
+    fn message(share: &ShareId, audience: &str, expires_ms: i64) -> Vec<u8> {
+        let mut m = share.0.to_vec();
+        m.extend_from_slice(&expires_ms.to_be_bytes());
+        m.extend_from_slice(audience.as_bytes());
+        m
+    }
+}
+
+/// "The endpoint `peer` opened this share with me", signed by the gateway's endpoint key (the
+/// `audience` of the share's grants). Useless to any other endpoint, and short-lived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectPass {
+    pub share: ShareId,
+    /// The app's endpoint id, hex.
+    pub peer: String,
+    pub issued_ms: i64,
+    pub expires_ms: i64,
+    #[serde(with = "crate::account::b64")]
+    pub sig: Vec<u8>,
+}
+
+impl DirectPass {
+    /// `gateway_key` is the secret of the gateway's endpoint id.
+    pub fn issue(gateway_key: &[u8; 32], share: ShareId, peer: &str, issued_ms: i64, expires_ms: i64) -> Self {
+        let expires_ms = expires_ms.min(issued_ms + MAX_PASS_MS);
+        let key = ed25519_dalek::SigningKey::from_bytes(gateway_key);
+        let sig = key.sign(&Self::message(&share, peer, issued_ms, expires_ms)).to_bytes().to_vec();
+        Self { share, peer: peer.to_string(), issued_ms, expires_ms, sig }
+    }
+
+    /// Whether `audience` (an endpoint id, hex) let `peer` in for `share`, and it still holds.
+    pub fn check(&self, audience: &str, share: &ShareId, peer: &str, now_ms: i64) -> bool {
+        if self.share != *share
+            || !self.peer.eq_ignore_ascii_case(peer)
+            || now_ms >= self.expires_ms
+            || now_ms + CLOCK_SKEW_MS < self.issued_ms
+            || self.expires_ms.saturating_sub(self.issued_ms) > MAX_PASS_MS
+        {
+            return false;
+        }
+        let mut pk = [0u8; 32];
+        if hex::decode_to_slice(audience, &mut pk).is_err() {
+            return false;
+        }
+        let (Ok(pk), Ok(sig)) =
+            (ed25519_dalek::VerifyingKey::from_bytes(&pk), ed25519_dalek::Signature::from_slice(&self.sig))
+        else {
+            return false;
+        };
+        pk.verify_strict(&Self::message(&self.share, &self.peer, self.issued_ms, self.expires_ms), &sig).is_ok()
+    }
+
+    fn message(share: &ShareId, peer: &str, issued_ms: i64, expires_ms: i64) -> Vec<u8> {
+        let mut m = PASS_CONTEXT.to_vec();
+        m.push(0);
+        m.extend_from_slice(&share.0);
+        m.extend_from_slice(&issued_ms.to_be_bytes());
+        m.extend_from_slice(&expires_ms.to_be_bytes());
+        m.extend_from_slice(peer.as_bytes());
+        m
+    }
+}
+
+/// What the gateway hands an app that opened a link which allows direct download.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectAccess {
+    pub permit: DirectPermit,
+    pub pass: DirectPass,
+    pub grants: Vec<ShareGrant>,
+    pub nodes: Vec<crate::head::NodeRef>,
+    /// In [`ShareManifest::chunk_order`], as in the registration.
+    pub chunks: Vec<crate::manifest::StoredRef>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // Registering a link with the gateway, and stopping it
 
 const REGISTRATION_CONTEXT: &str = "ursa share registration v1";
@@ -458,6 +587,9 @@ pub struct ShareRegistration {
     #[serde(flatten)]
     pub body: RegistrationBody,
     pub sig: HybridSig,
+    /// Allows direct download. Signed by itself, outside the body; an older gateway ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectPermit>,
 }
 
 impl ShareRegistration {
@@ -465,7 +597,7 @@ impl ShareRegistration {
         body.v = VERSION;
         body.account = account.public().clone();
         let sig = account.sign(REGISTRATION_CONTEXT, &serde_json::to_vec(&body).expect("registration serializes"));
-        Self { body, sig }
+        Self { body, sig, direct: None }
     }
 
     /// The gateway's check: signed by the account, every grant the account's, for this share and
@@ -487,6 +619,9 @@ impl ShareRegistration {
         if !b.account.verify(REGISTRATION_CONTEXT, &serde_json::to_vec(b).expect("registration serializes"), &self.sig)
         {
             return Err("the registration's signature does not verify".into());
+        }
+        if self.direct.as_ref().is_some_and(|d| !d.check(&b.account, &b.share, gateway, now_ms)) {
+            return Err("the direct download permit does not verify".into());
         }
         let mut covered: std::collections::HashMap<&str, std::collections::HashSet<ObjectId>> = Default::default();
         for g in &b.grants {
@@ -767,6 +902,61 @@ mod tests {
 
         assert!(registration(&a, |b| b.expires_ms = NOW).check(GATEWAY, NOW).is_err());
         assert!(registration(&a, |b| b.uses = Some(0)).check(GATEWAY, NOW).is_err());
+    }
+
+    #[test]
+    fn a_direct_permit_is_the_accounts_for_one_share_and_gateway() {
+        let a = Account::generate();
+        let r = registration(&a, |_| {});
+        let share = r.body.share;
+        let p = DirectPermit::issue(&a, share, GATEWAY, NOW + 1000);
+        assert!(p.check(a.public(), &share, GATEWAY, NOW));
+        assert!(!p.check(a.public(), &share, GATEWAY, NOW + 1000), "expired");
+        assert!(!p.check(a.public(), &share, "cc33", NOW), "another gateway");
+        assert!(!p.check(a.public(), &ShareSecret::generate().id(), GATEWAY, NOW), "another share");
+        assert!(!p.check(Account::generate().public(), &share, GATEWAY, NOW), "another account");
+
+        let mut with = r.clone();
+        with.direct = Some(p);
+        assert_eq!(with.check(GATEWAY, NOW), Ok(()));
+        with.direct = Some(DirectPermit::issue(&Account::generate(), share, GATEWAY, NOW + 1000));
+        assert!(with.check(GATEWAY, NOW).unwrap_err().contains("permit"));
+    }
+
+    /// What a gateway from before direct download does with a registration that allows it.
+    #[test]
+    fn an_older_gateway_still_accepts_a_registration_with_a_permit() {
+        #[derive(Deserialize)]
+        struct Older {
+            #[serde(flatten)]
+            body: RegistrationBody,
+            sig: HybridSig,
+        }
+        let a = Account::generate();
+        let mut r = registration(&a, |_| {});
+        r.direct = Some(DirectPermit::issue(&a, r.body.share, GATEWAY, NOW + 1000));
+        let old: Older = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        let seen = ShareRegistration { body: old.body, sig: old.sig, direct: None };
+        assert_eq!(seen.check(GATEWAY, NOW), Ok(()));
+    }
+
+    #[test]
+    fn a_direct_pass_is_for_one_endpoint_for_a_while() {
+        let key = [7u8; 32];
+        let gateway = hex::encode(ed25519_dalek::SigningKey::from_bytes(&key).verifying_key().to_bytes());
+        let share = ShareSecret::generate().id();
+        let p = DirectPass::issue(&key, share, "ee55", NOW, NOW + 10 * MAX_PASS_MS);
+        assert_eq!(p.expires_ms, NOW + MAX_PASS_MS, "capped");
+        assert!(p.check(&gateway, &share, "EE55", NOW));
+        assert!(!p.check(&gateway, &share, "ff66", NOW), "another endpoint");
+        assert!(!p.check(&gateway, &ShareSecret::generate().id(), "ee55", NOW), "another share");
+        assert!(!p.check(&gateway, &share, "ee55", p.expires_ms), "expired");
+        assert!(!p.check(&gateway, &share, "ee55", NOW - CLOCK_SKEW_MS - 1), "from the future");
+        assert!(!p.check(&hex::encode([9u8; 32]), &share, "ee55", NOW), "another gateway");
+        let mut longer = p.clone();
+        longer.expires_ms += 1;
+        longer.issued_ms += 1;
+        assert!(!longer.check(&gateway, &share, "ee55", NOW), "tampered");
     }
 
     #[test]

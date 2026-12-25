@@ -6,6 +6,7 @@ import { log } from './telemetry';
 export type ShareTarget = {
   fileIds: string[];
   folderIds: string[];
+  albumIds?: string[];
   /** What the screen calls it ("IMG_0042.jpg", "3 photos"). */
   label: string;
 };
@@ -19,6 +20,19 @@ export function setShareTarget(t: ShareTarget) {
 
 export function shareTarget(): ShareTarget | null {
   return target;
+}
+
+let albumFiles: string[] = [];
+
+/** Files on their way into an album; the caller then opens `/album-add`. */
+export function setAlbumFiles(ids: string[]) {
+  albumFiles = ids;
+}
+
+export function takeAlbumFiles(): string[] {
+  const ids = albumFiles;
+  albumFiles = [];
+  return ids;
 }
 
 const DAY_MS = 86_400_000;

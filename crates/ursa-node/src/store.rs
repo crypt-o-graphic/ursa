@@ -5,6 +5,10 @@
 //!   manifests, indexes), named by their BLAKE3 hash. One namespace per account keeps quotas and
 //!   deletion simple, and means no account can probe for another's objects.
 //! - `heads/<account>.json`: the account's signed head.
+//! - `albums/<account>/<feed>.json` and `.<hash>`: an owner's feeds in shared albums, each with its
+//!   sealed body; `albums/<account>/offers.json`: the album keys it has offered to friends.
+//!   `albums/<account>/doors.json`: its open album invite links, and who is waiting at them.
+//! - `certs/<account>.json`: a certificate a granted account's device showed.
 //! - `node/owners.json`, `node/grants.json`: who may use the node.
 //!
 //! Everything the node knows lives here, so with the S3 backend the node itself is stateless.
@@ -19,7 +23,8 @@ use futures_util::TryStreamExt;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use ursa_core::ObjectId;
-use ursa_core::account::AccountId;
+use ursa_core::account::{AccountId, DeviceCert};
+use ursa_core::albums::{AlbumDoor, AlbumFeed, AlbumKnock, AlbumOffer};
 use ursa_core::share::ShareId;
 
 /// A share link its account stopped, refused here until `until_ms` (when every grant for it has
@@ -63,6 +68,33 @@ fn object_key(account: &AccountId, id: &ObjectId) -> String {
 
 fn head_key(account: &AccountId) -> String {
     format!("heads/{account}.json")
+}
+
+fn feed_key(account: &AccountId, id: &ShareId) -> String {
+    format!("albums/{account}/{id}.json")
+}
+
+fn feed_body_key(f: &AlbumFeed) -> String {
+    format!("albums/{}/{}.{}", f.account.id, f.id, &f.body.to_hex()[..16])
+}
+
+fn offers_key(account: &AccountId) -> String {
+    format!("albums/{account}/offers.json")
+}
+
+fn doors_key(account: &AccountId) -> String {
+    format!("albums/{account}/doors.json")
+}
+
+/// An owner's open album invite links, and who is waiting at them.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Doors {
+    pub open: Vec<AlbumDoor>,
+    pub knocks: Vec<AlbumKnock>,
+}
+
+fn cert_key(account: &AccountId) -> String {
+    format!("certs/{account}.json")
 }
 
 const OWNERS_KEY: &str = "node/owners.json";
@@ -262,6 +294,70 @@ impl Store {
         all.sort_by_key(|o| o.id);
         all.truncate(limit);
         Ok(all)
+    }
+
+    pub async fn feed(&self, account: &AccountId, id: &ShareId) -> Result<Option<AlbumFeed>> {
+        match self.get_raw(&feed_key(account, id)).await? {
+            Some(b) => Ok(Some(serde_json::from_slice(&b).context("read an album feed")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn feed_body(&self, f: &AlbumFeed) -> Result<Option<Vec<u8>>> {
+        self.get_raw(&feed_body_key(f)).await
+    }
+
+    /// Stores a feed and its body, then deletes the body it replaces.
+    pub async fn set_feed(&self, f: &AlbumFeed, body: Vec<u8>) -> Result<()> {
+        let old = self.feed(&f.account.id, &f.id).await?;
+        self.put_raw(&feed_body_key(f), body).await?;
+        self.put_raw(&feed_key(&f.account.id, &f.id), serde_json::to_vec(f)?).await?;
+        if let Some(old) = old.filter(|o| o.body != f.body) {
+            self.delete_raw(&feed_body_key(&old)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_feed(&self, account: &AccountId, id: &ShareId) -> Result<()> {
+        if let Some(f) = self.feed(account, id).await? {
+            self.delete_raw(&feed_key(account, id)).await?;
+            self.delete_raw(&feed_body_key(&f)).await?;
+        }
+        Ok(())
+    }
+
+    /// The album keys an owner has offered and to whom.
+    pub async fn offers(&self, account: &AccountId) -> Result<Vec<AlbumOffer>> {
+        match self.get_raw(&offers_key(account)).await? {
+            Some(b) => Ok(serde_json::from_slice(&b).context("read album offers")?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn set_offers(&self, account: &AccountId, offers: &[AlbumOffer]) -> Result<()> {
+        self.put_raw(&offers_key(account), serde_json::to_vec(offers)?).await
+    }
+
+    pub async fn doors(&self, account: &AccountId) -> Result<Doors> {
+        match self.get_raw(&doors_key(account)).await? {
+            Some(b) => Ok(serde_json::from_slice(&b).context("read album doors")?),
+            None => Ok(Doors::default()),
+        }
+    }
+
+    pub async fn set_doors(&self, account: &AccountId, d: &Doors) -> Result<()> {
+        self.put_raw(&doors_key(account), serde_json::to_vec(d)?).await
+    }
+
+    pub async fn cert(&self, account: &AccountId) -> Result<Option<DeviceCert>> {
+        match self.get_raw(&cert_key(account)).await? {
+            Some(b) => Ok(Some(serde_json::from_slice(&b).context("read a certificate")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_cert(&self, cert: &DeviceCert) -> Result<()> {
+        self.put_raw(&cert_key(&cert.account.id), serde_json::to_vec(cert)?).await
     }
 
     pub async fn head(&self, account: &AccountId) -> Result<Option<Vec<u8>>> {

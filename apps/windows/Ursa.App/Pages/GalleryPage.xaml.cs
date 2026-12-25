@@ -120,6 +120,7 @@ public sealed partial class GalleryPage : Page
         DownloadButton.IsEnabled = n > 0;
         DeleteButton.IsEnabled = n > 0;
         ShareButton.IsEnabled = n > 0;
+        AlbumButton.IsEnabled = n > 0;
         DownloadButton.Label = n > 1 ? $"Download {n}" : "Download";
         DeleteButton.Label = n > 1 ? $"Delete {n}" : "Delete";
     }
@@ -260,6 +261,9 @@ public sealed partial class GalleryPage : Page
     }
 
     private async void OnShare(object sender, RoutedEventArgs e) => await ShareAsync(Selected);
+
+    private async void OnAddToAlbum(object sender, RoutedEventArgs e) =>
+        await Guard(() => AlbumDialogs.AddAsync(XamlRoot, [.. Selected.Select(i => i.FileId)]));
 
     private async Task ShareAsync(IReadOnlyList<GalleryItem> items)
     {

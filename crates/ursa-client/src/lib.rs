@@ -6,12 +6,15 @@
 //!   friends, library index), keeps connections to the pool, stores and fetches coded objects,
 //!   and offers link codes to new devices.
 
+pub mod albums;
 pub mod capacity;
 pub mod folders;
 pub mod gc;
 pub mod library;
+pub mod links;
 pub mod locator;
 mod objects;
+mod remote;
 pub mod shares;
 mod stats;
 pub mod storage;
@@ -34,8 +37,14 @@ use ursa_core::head::{AccountState, DeviceEntry, Friend, Head, NodeRef};
 use ursa_proto::link::{LinkCode, LinkHandler, LinkNetwork};
 use ursa_proto::{ClaimLink, HeadPut, NodeClient, NodeInfo, Role, parse_addr, ticket_of};
 
+pub use albums::{
+    AlbumAsk, AlbumFile, AlbumInfo, AlbumInvite, AlbumLinkInfo, AlbumLinkOptions, AlbumPerson, AlbumRequest, AlbumSync,
+    AlbumView, InvitePeek,
+};
 pub use folders::{Edit, FolderItem, LibraryTree};
 pub use library::{Item, UploadMeta};
+pub use links::{LinkFile, LinkInfo, LinkOpened};
+pub use remote::Imported;
 pub use shares::{ShareLink, ShareOptions, StopReport};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -250,6 +259,9 @@ pub struct Session {
     /// Uploads whose objects are stored but whose index entries are not written yet (see
     /// `upload_staged`): reads see them, and the next index change writes them.
     pending: std::sync::Mutex<Vec<library::Staged>>,
+    /// Other people's share links open now, by share id.
+    links: std::sync::Mutex<HashMap<String, Arc<links::OpenLink>>>,
+    albums: albums::Albums,
 }
 
 /// A node in the pool, as seen right now.
@@ -309,6 +321,8 @@ impl Session {
             head: Mutex::new(None),
             index_lock: Mutex::new(()),
             pending: std::sync::Mutex::new(Vec::new()),
+            links: std::sync::Mutex::new(HashMap::new()),
+            albums: albums::Albums::default(),
         })
     }
 
@@ -337,10 +351,13 @@ impl Session {
     // Connections
 
     fn addr_of(r: &NodeRef) -> Result<EndpointAddr> {
-        match &r.ticket {
-            Some(t) => parse_addr(t),
-            None => parse_addr(&r.id),
+        let addr = parse_addr(r.ticket.as_deref().unwrap_or(&r.id))?;
+        // Connections are kept by `id`, and addresses come from other people too (invites, albums):
+        // a ticket for another node must not answer in this one's name.
+        if !addr.id.to_string().eq_ignore_ascii_case(&r.id) {
+            bail!("the address given for node {} is another node's", short(&r.id));
         }
+        Ok(addr)
     }
 
     /// An authenticated connection to a node, reusing a live one.

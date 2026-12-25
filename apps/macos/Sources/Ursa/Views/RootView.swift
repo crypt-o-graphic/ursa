@@ -1,11 +1,12 @@
 import SwiftUI
 
 enum Screen: String, Hashable, CaseIterable {
-    case photos, files, links, pool, usage, account
+    case photos, albums, files, links, pool, usage, account
 
     var title: String {
         switch self {
         case .photos: "Photos"
+        case .albums: "Albums"
         case .files: "Files"
         case .links: "Shared Links"
         case .pool: "Pool"
@@ -17,6 +18,7 @@ enum Screen: String, Hashable, CaseIterable {
     var symbol: String {
         switch self {
         case .photos: "photo.on.rectangle"
+        case .albums: "rectangle.stack"
         case .files: "folder"
         case .links: "link"
         case .pool: "circle.hexagongrid"
@@ -108,8 +110,9 @@ struct MainView: View {
         NavigationSplitView {
             List(selection: Binding($screen)) {
                 Section("Library") {
-                    ForEach([Screen.photos, .files, .links], id: \.self) { s in
+                    ForEach([Screen.photos, .albums, .files, .links], id: \.self) { s in
                         Label(s.title, systemImage: s.symbol).tag(s)
+                            .badge(s == .albums ? model.invites.count + model.albumRequests.count : 0)
                     }
                 }
                 Section("Storage") {
@@ -145,6 +148,7 @@ extension MainView {
     var detail: some View {
         switch screen {
         case .photos: PhotosView()
+        case .albums: AlbumsView()
         case .files: FilesView()
         case .links: SharedLinksView()
         case .pool: PoolView()

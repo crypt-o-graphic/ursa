@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use ursa_client::{Device, Edit, NetConfig, Session, UploadMeta};
 use ursa_core::account::{Account, KeyFile, recovery_phrase, root_from_phrase};
+use ursa_core::albums::AlbumRole;
 use ursa_core::crypto::AccountKey;
 
 #[derive(Parser)]
@@ -143,6 +144,32 @@ enum Cmd {
         /// Ask for this passphrase when it is opened.
         #[arg(long, env = "URSA_SHARE_PASSPHRASE", hide_env_values = true)]
         passphrase: Option<String>,
+        /// Never let an Ursa app download from the nodes themselves (which shows it this account's
+        /// id and nodes): everything goes through the gateway.
+        #[arg(long)]
+        gateway_only: bool,
+    },
+    /// Open someone's share link. Alone, it lists what is in it; --out saves it to a folder, and
+    /// --import copies it into this account's library. Opening spends one of the link's uses.
+    Open {
+        link: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        import: bool,
+        /// With --import: into this library folder (a path, made if missing).
+        #[arg(long, requires = "import")]
+        dir: Option<String>,
+        /// Only these files, by the number the list shows.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<u32>,
+        #[arg(long, env = "URSA_SHARE_PASSPHRASE", hide_env_values = true)]
+        passphrase: Option<String>,
+    },
+    /// Albums, this account's and shared ones. Alone, lists them: id, role, files, owner, name.
+    Album {
+        #[command(subcommand)]
+        cmd: Option<AlbumCmd>,
     },
     /// List this account's share links: id, expiry, name, link.
     Shares,
@@ -176,6 +203,192 @@ enum Cmd {
         #[arg(long, default_value_t = 72.0)]
         grace_hours: f64,
     },
+}
+
+#[derive(Subcommand)]
+enum AlbumCmd {
+    /// Make an album of library files (by path); prints its id.
+    New {
+        name: String,
+        paths: Vec<String>,
+    },
+    /// The files in an album, as JSON.
+    Show {
+        id: String,
+    },
+    /// Put library files in an album: your own, or one you may add to.
+    Add {
+        id: String,
+        paths: Vec<String>,
+    },
+    /// Take your files out of an album (they stay in the library).
+    Take {
+        id: String,
+        paths: Vec<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// Delete an album. Its files stay in the library.
+    Rm {
+        id: String,
+    },
+    /// Set who is in your album (friends' account ids), replacing who was; nobody: stop sharing.
+    Share {
+        id: String,
+        /// May add their own files.
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<String>,
+        /// May only look.
+        #[arg(long, value_delimiter = ',')]
+        view: Vec<String>,
+    },
+    /// Pick up what others changed, publish what you did, and list albums offered to you.
+    Sync,
+    /// Join an album offered to you.
+    Join {
+        id: String,
+    },
+    /// Leave an album, or turn an offer down.
+    Leave {
+        id: String,
+    },
+    /// Save an album's files to a folder.
+    Get {
+        id: String,
+        out: PathBuf,
+    },
+    /// Copy other people's files from an album into your library, but for those it already has.
+    Import {
+        id: String,
+        #[arg(long)]
+        dir: Option<String>,
+    },
+    /// Make an invite link to your album, for someone who is not a friend; prints it. You let
+    /// each person in (`requests` in `sync`, then `answer`), unless --auto.
+    Invite {
+        id: String,
+        /// They may add their own files; otherwise only look.
+        #[arg(long)]
+        add: bool,
+        /// How many days it lasts (at most 30).
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// How many people it lets in (default: until it expires).
+        #[arg(long)]
+        uses: Option<u32>,
+        /// Let in whoever has the link without asking you.
+        #[arg(long)]
+        auto: bool,
+    },
+    /// List an album's invite links: id, who may do what, people let in, open or not, link.
+    Invites {
+        id: String,
+    },
+    /// Stop an invite link, by its id. Who is in the album stays in.
+    Uninvite {
+        link: String,
+    },
+    /// Let someone who asked in to your album, or turn them down.
+    Answer {
+        id: String,
+        account: String,
+        #[arg(long)]
+        no: bool,
+    },
+    /// Ask to join an album, with the invite link someone sent you. They see your name, account
+    /// id and nodes. Then `sync` until you are in.
+    Ask {
+        link: String,
+    },
+}
+
+fn print_imported(done: &ursa_client::Imported) {
+    for i in &done.items {
+        println!("{}\t{}", i.file_id, i.name);
+    }
+    if done.already > 0 {
+        eprintln!("{} already in your library", done.already);
+    }
+}
+
+async fn album(s: &Session, cmd: &Option<AlbumCmd>) -> Result<()> {
+    let files = async |paths: &[String]| -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for p in paths {
+            match find(s, p).await?.with_context(|| format!("nothing at {p}"))? {
+                Found::File(id) => out.push(id),
+                Found::Folder(_) => bail!("{p} is a folder: albums hold files"),
+            }
+        }
+        Ok(out)
+    };
+    let person = |role| move |a: &String| ursa_client::AlbumPerson { account: a.clone(), name: String::new(), role };
+    match cmd {
+        None => {
+            for a in s.albums().await? {
+                println!("{a}");
+            }
+        }
+        Some(AlbumCmd::New { name, paths }) => println!("{}", s.create_album(name, &files(paths).await?).await?),
+        Some(AlbumCmd::Show { id }) => println!("{}", serde_json::to_string_pretty(&s.open_album(id).await?)?),
+        Some(AlbumCmd::Add { id, paths }) => s.add_to_album(id, &files(paths).await?).await?,
+        Some(AlbumCmd::Take { id, paths }) => s.remove_from_album(id, &files(paths).await?).await?,
+        Some(AlbumCmd::Rename { id, name }) => s.rename_album(id, name).await?,
+        Some(AlbumCmd::Rm { id }) => s.delete_album(id).await?,
+        Some(AlbumCmd::Share { id, add, view }) => {
+            let people: Vec<_> = add
+                .iter()
+                .map(person(AlbumRole::Contributor))
+                .chain(view.iter().map(person(AlbumRole::Viewer)))
+                .collect();
+            s.set_album_members(id, &people).await?;
+        }
+        Some(AlbumCmd::Sync) => println!("{}", serde_json::to_string_pretty(&s.sync_albums().await?)?),
+        Some(AlbumCmd::Join { id }) => s.join_album(id).await?,
+        Some(AlbumCmd::Leave { id }) => {
+            s.sync_albums().await?;
+            s.leave_album(id).await?;
+        }
+        Some(AlbumCmd::Get { id, out }) => {
+            s.open_album(id).await?;
+            for p in s.download_album(id, &[], out, |_, _| {}).await? {
+                println!("{}", p.display());
+            }
+        }
+        Some(AlbumCmd::Import { id, dir }) => {
+            s.open_album(id).await?;
+            let dir = match dir {
+                Some(d) => s.make_folders(d).await?,
+                None => None,
+            };
+            print_imported(&s.import_album(id, &[], dir, |_, _| {}).await?);
+        }
+        Some(AlbumCmd::Invite { id, add, days, uses, auto }) => {
+            let opts = ursa_client::AlbumLinkOptions {
+                role: if *add { AlbumRole::Contributor } else { AlbumRole::Viewer },
+                expires_in_ms: i64::from(*days) * 24 * 60 * 60 * 1000,
+                uses: *uses,
+                approve: !auto,
+            };
+            println!("{}", s.create_album_link(id, opts).await?.link);
+        }
+        Some(AlbumCmd::Invites { id }) => {
+            for l in s.album_links(id).await? {
+                let role = if l.role == AlbumRole::Contributor { "add" } else { "look" };
+                let open = if l.open { "open" } else { "closed" };
+                println!("{}\t{role}\t{}\t{open}\t{}", l.id, l.joined, l.link);
+            }
+        }
+        Some(AlbumCmd::Uninvite { link }) => s.stop_album_link(link).await?,
+        Some(AlbumCmd::Answer { id, account, no }) => s.answer_album_request(id, account, !no).await?,
+        Some(AlbumCmd::Ask { link }) => {
+            let p = s.ask_for_album(link).await?;
+            println!("{}\t{}\t{}", p.id, p.owner, p.name);
+        }
+    }
+    Ok(())
 }
 
 /// What a library path names.
@@ -519,13 +732,42 @@ async fn run(cli: &Cli, device: &Arc<Device>, platform: &str) -> Result<()> {
             let s = session(cli, device, platform).await?;
             println!("published to {} relay(s)", s.publish_locator().await?);
         }
-        Cmd::Share { paths, name, days, uses, passphrase } => {
+        Cmd::Open { link, out, import, dir, only, passphrase } => {
+            let s = session(cli, device, platform).await?;
+            let info = match s.open_link(link, passphrase.as_deref()).await? {
+                ursa_client::LinkOpened::Open(i) => i,
+                ursa_client::LinkOpened::NeedsPassphrase => bail!("this link needs its passphrase (--passphrase)"),
+            };
+            eprintln!("{} ({} files, {} bytes)", info.name, info.files.len(), info.bytes);
+            if let Some(out) = out {
+                for p in s.download_link(&info.link_id, only, out, |_, _| {}).await? {
+                    println!("{}", p.display());
+                }
+            }
+            if *import {
+                let dir = match dir {
+                    Some(d) => s.make_folders(d).await?,
+                    None => None,
+                };
+                print_imported(&s.import_link(&info.link_id, only, dir, |_, _| {}).await?);
+            }
+            if out.is_none() && !import {
+                for f in &info.files {
+                    let path = if f.dir.is_empty() { f.name.clone() } else { format!("{}/{}", f.dir, f.name) };
+                    println!("{}\t{}\t{path}", f.index, f.size);
+                }
+            }
+            let t = s.link_traffic(&info.link_id)?;
+            eprintln!("pieces: {} from the nodes, {} through the gateway", t.direct_chunks, t.gateway_chunks);
+        }
+        Cmd::Share { paths, name, days, uses, passphrase, gateway_only } => {
             let s = session(cli, device, platform).await?;
             let mut opts = ursa_client::ShareOptions {
                 name: name.clone(),
                 expires_in_ms: (days * 24.0 * 3600.0 * 1000.0) as i64,
                 uses: *uses,
                 passphrase: passphrase.clone(),
+                gateway_only: *gateway_only,
                 ..Default::default()
             };
             for p in paths {
@@ -538,6 +780,10 @@ async fn run(cli: &Cli, device: &Arc<Device>, platform: &str) -> Result<()> {
             let link = s.share(opts).await?;
             eprintln!("{} ({} files), until {}", link.name, link.files, link.expires_ms);
             println!("{}", link.url);
+        }
+        Cmd::Album { cmd } => {
+            let s = session(cli, device, platform).await?;
+            album(&s, cmd).await?;
         }
         Cmd::Shares => {
             let s = session(cli, device, platform).await?;

@@ -19,6 +19,8 @@ public sealed partial class SharesPage : Page
 
     protected override async void OnNavigatedTo(NavigationEventArgs e) => await LoadAsync();
 
+    private async void OnOpenLink(object sender, RoutedEventArgs e) => await OpenLinkDialog.ShowAsync(XamlRoot);
+
     private async void OnRefresh(object sender, RoutedEventArgs e) => await LoadAsync();
 
     private async void OnRefreshAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)

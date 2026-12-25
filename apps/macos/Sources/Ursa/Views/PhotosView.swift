@@ -14,6 +14,7 @@ struct PhotosView: View {
     @State private var confirmDelete: [LibraryFile] = []
     @State private var dropTargeted = false
     @State private var sharing: ShareTarget?
+    @State private var newAlbum: NewAlbumFiles?
     @FocusState private var gridFocused: Bool
 
     private let spacing: CGFloat = 4
@@ -40,6 +41,9 @@ struct PhotosView: View {
             Text("They'll be removed from your library on every device.")
         }
         .sheet(item: $sharing) { target in ShareSheet(target: target) }
+        .sheet(item: $newAlbum) { new in
+            AlbumNameSheet(title: "New Album", action: "Create", name: "") { _ = try await model.createAlbum($0, files: new.files) }
+        }
         .onChange(of: model.libraryVersion) {
             let ids = Set(media.map(\.fileId))
             selection.formIntersection(ids)
@@ -140,6 +144,7 @@ struct PhotosView: View {
                 Button("Open") { viewing = item }
                 Button(targets.count > 1 ? "Download \(targets.count) Items…" : "Download…") { download(targets) }
                 Button("Share Link…") { share(targets) }
+                AddToAlbumMenu(files: targets.map(\.fileId)) { newAlbum = NewAlbumFiles(files: $0) }
                 Divider()
                 Button(targets.count > 1 ? "Delete \(targets.count) Items…" : "Delete…", role: .destructive) { confirmDelete = targets }
             }
@@ -182,6 +187,9 @@ struct PhotosView: View {
             Button("Share Link…", systemImage: "link") { share(selectedItems) }
                 .disabled(selection.isEmpty || !model.connected)
                 .help("Make a link that opens the selected items in a browser")
+            AddToAlbumMenu(files: selectedItems.map(\.fileId)) { newAlbum = NewAlbumFiles(files: $0) }
+                .disabled(selection.isEmpty || !model.connected)
+                .help("Put the selected items in an album")
             Button("Delete…", systemImage: "trash") { confirmDelete = selectedItems }
                 .disabled(selection.isEmpty || !model.connected)
                 .help("Delete the selected items")
@@ -366,7 +374,8 @@ struct Viewer: View {
     var open: (LibraryFile) -> Void
     var close: () -> Void
     var download: (LibraryFile) -> Void
-    var delete: (LibraryFile) -> Void
+    /// nil: not this account's to delete.
+    var delete: ((LibraryFile) -> Void)?
 
     @State private var image: NSImage?
     @State private var player: AVPlayer?
@@ -418,7 +427,7 @@ struct Viewer: View {
                         Label(failed, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                     }
                     Button("Download…", systemImage: "square.and.arrow.down") { download(item) }
-                    Button("Delete…", systemImage: "trash") { delete(item) }
+                    if let delete { Button("Delete…", systemImage: "trash") { delete(item) } }
                     Button("Close", systemImage: "xmark", action: close).keyboardShortcut(.cancelAction)
                 }
                 .labelStyle(.iconOnly)
@@ -439,7 +448,7 @@ struct Viewer: View {
         .onKeyPress(.leftArrow) { step(-1); return .handled }
         .onKeyPress(.rightArrow) { step(1); return .handled }
         .onKeyPress(.space) { close(); return .handled }
-        .onDeleteCommand { delete(item) }
+        .onDeleteCommand { delete?(item) }
         .task(id: item.fileId) { await load() }
         .onDisappear { player?.pause() }
     }

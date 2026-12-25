@@ -55,6 +55,16 @@ final class AppModel {
     private(set) var libraryVersion = 0
     private var lastRefresh = Date.distantPast
 
+    // Albums (Albums.swift)
+    var albums: [Album] = []
+    var invites: [AlbumInvite] = []
+    /// Bumped whenever an album may show something new.
+    /// People asking to be let in to this account's albums, and albums it asked to be let in to.
+    var albumRequests: [AlbumRequest] = []
+    var albumAsks: [AlbumAsk] = []
+    @ObservationIgnored var albumWatch: Task<Void, Never>?
+    var albumsVersion = 0
+
     static let deviceName = Host.current().localizedName ?? "Mac"
 
     // -----------------------------------------------------------------------------------------
@@ -83,6 +93,7 @@ final class AppModel {
                 try await refreshPool()
                 if connected {
                     try await refreshLibrary()
+                    Task { try? await refreshAlbums() }
                     Task { await resumeSwitch() }
                 }
             }
@@ -186,7 +197,10 @@ final class AppModel {
         try await refreshAccount(fromNodes: true)
         guard hasAccount else { return }
         try await refreshPool()
-        if connected { try await refreshLibrary() }
+        if connected {
+            try await refreshLibrary()
+            Task { try? await refreshAlbums() }
+        }
     }
 
     /// When Ursa comes back to the front: what other devices did meanwhile, at most once a minute.
@@ -279,6 +293,12 @@ final class AppModel {
         items = []
         folders = []
         shares = []
+        albums = []
+        invites = []
+        albumRequests = []
+        albumAsks = []
+        albumWatch?.cancel()
+        albumWatch = nil
         pool = []
         connected = false
         try? await refreshAccount()
@@ -532,7 +552,16 @@ final class AppModel {
         try await refreshLibrary()
     }
 
+    /// Runs a transfer of `bytes` with its share of the bar.
+    func counted<T>(_ bytes: UInt64, _ run: (Progress) async throws -> T) async throws -> T {
+        let counted = Counted()
+        begin(bytes)
+        defer { end(bytes, counted) }
+        return try await run(track(counted))
+    }
+
     func download(_ item: LibraryFile, to url: URL) async throws {
+        if let from = Borrowed(item.fileId) { return try await fetchBorrowed(from, size: item.size, to: url) }
         let counted = Counted()
         begin(item.size)
         defer { end(item.size, counted) }
@@ -551,7 +580,8 @@ final class AppModel {
 
     private func cachedOriginal(_ item: LibraryFile) -> URL {
         let ext = (item.name as NSString).pathExtension
-        return LocalStore.viewCache.appendingPathComponent(ext.isEmpty ? item.fileId : "\(item.fileId).\(ext)")
+        let id = item.fileId.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "|", with: "-")
+        return LocalStore.viewCache.appendingPathComponent(ext.isEmpty ? id : "\(id).\(ext)")
     }
 
     /// The whole file, fetched into a local view cache once and reused after that.
@@ -577,15 +607,17 @@ final class AppModel {
         shares = try await core.shares()
     }
 
-    /// Makes a link for these files and folders (everything in them).
-    func share(files: [String], folders: [String], name: String, expiresIn: Duration,
-               uses: UInt32?, passphrase: String?) async throws -> ShareLinkInfo {
+    /// Makes a link for these files, folders (everything in them) and albums (this account's files).
+    /// `direct`: an Ursa app that opens it may download from the nodes themselves.
+    func share(files: [String], folders: [String], albums: [String] = [], name: String, expiresIn: Duration,
+               uses: UInt32?, passphrase: String?, direct: Bool = true) async throws -> ShareLinkInfo {
         let ms = expiresIn.components.seconds * 1000
         let link = try await core.share(request: ShareRequest(
             fileIds: files, folderIds: folders,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             expiresInMs: ms, uses: uses,
-            passphrase: passphrase.flatMap { $0.isEmpty ? nil : $0 }
+            passphrase: passphrase.flatMap { $0.isEmpty ? nil : $0 },
+            gatewayOnly: !direct, albumIds: albums
         ))
         shares.removeAll { $0.id == link.id }
         shares.insert(link, at: 0)

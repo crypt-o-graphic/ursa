@@ -4,7 +4,7 @@
 //! and stale writes); only the account can open its payload, which says where the account's
 //! things are: its devices, home nodes, friends, and the current library index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +70,23 @@ pub struct AccountState {
     /// app's built-in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_gateway: Option<String>,
+    /// Shared albums this account owns or has joined; see [`crate::albums`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_albums: Vec<crate::albums::SharedAlbum>,
+    /// Album offers this account turned down, and albums it left: by [`crate::albums::joined_id`],
+    /// with when it had been let in. Being let in again after that shows the offer again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declined_albums: BTreeMap<crate::albums::AlbumId, i64>,
+    /// Feeds of this account's that ended (someone was taken out, or sharing stopped) and that
+    /// some home node has yet to be told about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended_feeds: Vec<crate::albums::EndedFeed>,
+    /// Invite links to this account's albums that it has not stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub album_links: Vec<crate::albums::AlbumLink>,
+    /// Albums this account asked to join with an invite link and has not been let in to yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_albums: Vec<crate::albums::AskedAlbum>,
     /// Fields from a newer version, kept so saving the head here does not drop them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -92,6 +109,9 @@ pub struct ShareRecord {
     /// Whether opening it needs a passphrase (which is not kept).
     #[serde(default)]
     pub passphrase: bool,
+    /// Whether an Ursa app opening it may download from the nodes themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     pub files: u32,
     pub bytes: u64,
     /// The device that made it, by name.
@@ -221,6 +241,10 @@ pub struct IndexEntry {
     /// When `dir` or `name` last changed, ms; the newest wins a merge.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub placed_ms: i64,
+    /// What other people's files this one is a copy of ([`crate::share::SharedFile::mark`]), so
+    /// copying the same one again is known without downloading it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub from: BTreeSet<ObjectId>,
     /// Fields from a newer version, kept so writing the index here does not drop them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -245,6 +269,7 @@ impl IndexEntry {
             dir: None,
             name: None,
             placed_ms: 0,
+            from: BTreeSet::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -268,6 +293,9 @@ pub struct LibraryIndex {
     /// The folder tree; see [`crate::folders`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folders: BTreeMap<crate::folders::FolderId, crate::folders::Folder>,
+    /// Albums; see [`crate::albums`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub albums: BTreeMap<crate::albums::AlbumId, crate::albums::Album>,
     /// Fields from a newer version, kept so writing the index here does not drop them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -295,6 +323,7 @@ impl LibraryIndex {
         for (id, e) in &other.entries {
             let mine = self.entries.entry(*id).or_insert_with(|| e.clone());
             mine.deleted |= e.deleted;
+            mine.from.extend(e.from.iter().copied());
             if e.rev > mine.rev || (mine.at.is_none() && e.rev == mine.rev) {
                 mine.at = e.at.clone();
                 mine.manifest = e.manifest;
@@ -308,6 +337,9 @@ impl LibraryIndex {
         }
         for (id, f) in &other.folders {
             self.folders.entry(id.clone()).or_insert_with(|| f.clone()).merge(f);
+        }
+        for (id, a) in &other.albums {
+            self.albums.entry(id.clone()).or_insert_with(|| a.clone()).merge(a);
         }
     }
 

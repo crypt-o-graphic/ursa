@@ -25,6 +25,12 @@ export default function MainLayout() {
       <Stack.Screen name="pool" options={{ title: 'Pool' }} />
       <Stack.Screen name="usage" options={{ title: 'Usage' }} />
       <Stack.Screen name="recovery" options={{ title: 'Recovery' }} />
+      <Stack.Screen name="album" options={{ title: 'Album' }} />
+      <Stack.Screen name="album-edit" options={{ title: 'New album' }} />
+      <Stack.Screen name="album-add" options={{ title: 'Add to album' }} />
+      <Stack.Screen name="album-people" options={{ title: 'People' }} />
+      <Stack.Screen name="album-invite" options={{ title: 'New invite link' }} />
+      <Stack.Screen name="open-link" options={{ title: 'Open a share link' }} />
       <Stack.Screen name="share" options={{ title: 'Share link' }} />
       <Stack.Screen name="shares" options={{ title: 'Shared links' }} />
       <Stack.Screen name="share-gateway" options={{ title: 'Share gateway' }} />

@@ -86,6 +86,26 @@ class UrsaCoreModule : Module() {
       }
     }
 
+  /**
+   * Someone else's file in the cache, fetched once into `files/<key>`. The core names what it
+   * writes, so it goes to a folder of its own first, and a download cut short is never taken for
+   * the file.
+   */
+  private suspend fun borrowed(key: String, name: String, fetch: suspend (String) -> List<String>): String {
+    val dir = File(context.cacheDir, "files/${key.replace(Regex("[^A-Za-z0-9-]"), "-")}").apply { mkdirs() }
+    val out = File(dir, Media.safeName(name))
+    if (!out.exists()) {
+      val part = File(dir, "part-${System.nanoTime()}").apply { mkdirs() }
+      try {
+        val got = call { fetch(part.absolutePath) }.firstOrNull() ?: throw UrsaCoreException("the file is gone")
+        if (!File(got).renameTo(out) && !out.exists()) throw UrsaCoreException("could not keep $name")
+      } finally {
+        part.deleteRecursively()
+      }
+    }
+    return Uri.fromFile(out).toString()
+  }
+
   private fun deviceName(): String =
     Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
       ?: "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
@@ -262,6 +282,8 @@ class UrsaCoreModule : Module() {
           expiresInMs = (request["expiresInMs"] as? Number)?.toLong() ?: throw UrsaCoreException("the link needs an expiry"),
           uses = (request["uses"] as? Number)?.toInt()?.toUInt(),
           passphrase = (request["passphrase"] as? String)?.takeIf { it.isNotEmpty() },
+          gatewayOnly = request["gatewayOnly"] as? Boolean ?: false,
+          albumIds = (request["albumIds"] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
         )
       call { core.share(share).toMap() }
     }
@@ -273,6 +295,83 @@ class UrsaCoreModule : Module() {
         mapOf("gateway" to r.gateway, "homeNodes" to r.homeNodes.toInt(), "nodes" to r.nodes.toInt())
       }
     }
+
+    // Someone else's share link. JSON as `ursa_client::links` writes it.
+    AsyncFunction("openLink") Coroutine { url: String, passphrase: String? -> call { core.openLink(url, passphrase) } }
+
+    AsyncFunction("closeLink") Coroutine { linkId: String -> call { core.closeLink(linkId) } }
+
+    AsyncFunction("linkThumb") Coroutine { linkId: String, file: Int ->
+      call { Uri.fromFile(File(core.linkThumb(linkId, file.toUInt()))).toString() }
+    }
+
+    AsyncFunction("downloadLinkFile") Coroutine { linkId: String, file: Int, name: String, task: String ->
+      borrowed("link-$linkId-$file", name) { dir -> core.downloadLink(linkId, listOf(file.toUInt()), dir, progress(task)) }
+    }
+
+    AsyncFunction("importLink") Coroutine { linkId: String, files: List<Int>, dir: String?, task: String ->
+      call { imported(core.importLink(linkId, files.map { it.toUInt() }, dir, progress(task))) }
+    }
+
+    // Albums. JSON as `ursa_client::albums` writes it.
+    AsyncFunction("albums") Coroutine { -> call { core.albumsJson() } }
+
+    AsyncFunction("album") Coroutine { albumId: String -> call { core.albumJson(albumId) } }
+
+    AsyncFunction("syncAlbums") Coroutine { -> call { core.syncAlbumsJson() } }
+
+    AsyncFunction("createAlbum") Coroutine { name: String, fileIds: List<String> -> call { core.createAlbum(name, fileIds) } }
+
+    AsyncFunction("renameAlbum") Coroutine { albumId: String, name: String -> call { core.renameAlbum(albumId, name) } }
+
+    AsyncFunction("deleteAlbum") Coroutine { albumId: String -> call { core.deleteAlbum(albumId) } }
+
+    AsyncFunction("setAlbumCover") Coroutine { albumId: String, fileId: String? -> call { core.setAlbumCover(albumId, fileId) } }
+
+    AsyncFunction("addToAlbum") Coroutine { albumId: String, fileIds: List<String> -> call { core.addToAlbum(albumId, fileIds) } }
+
+    AsyncFunction("removeFromAlbum") Coroutine { albumId: String, fileIds: List<String> ->
+      call { core.removeFromAlbum(albumId, fileIds) }
+    }
+
+    AsyncFunction("setAlbumMembers") Coroutine { albumId: String, membersJson: String ->
+      call { core.setAlbumMembers(albumId, membersJson) }
+    }
+
+    AsyncFunction("joinAlbum") Coroutine { albumId: String -> call { core.joinAlbum(albumId) } }
+
+    AsyncFunction("leaveAlbum") Coroutine { albumId: String -> call { core.leaveAlbum(albumId) } }
+
+    AsyncFunction("albumThumb") Coroutine { albumId: String, key: String ->
+      call { Uri.fromFile(File(core.albumThumb(albumId, key))).toString() }
+    }
+
+    AsyncFunction("downloadAlbumFile") Coroutine { albumId: String, key: String, name: String, task: String ->
+      borrowed("album-$key", name) { dir -> core.downloadAlbum(albumId, listOf(key), dir, progress(task)) }
+    }
+
+    AsyncFunction("importAlbum") Coroutine { albumId: String, keys: List<String>, dir: String?, task: String ->
+      call { imported(core.importAlbum(albumId, keys, dir, progress(task))) }
+    }
+
+    // Invite links to albums, for people who aren't friends.
+    AsyncFunction("createAlbumLink") Coroutine { albumId: String, role: String, expiresInMs: Double, uses: Int?, approve: Boolean ->
+      call { core.createAlbumLink(albumId, role, expiresInMs.toLong(), uses?.toUInt(), approve) }
+    }
+
+    AsyncFunction("albumLinks") Coroutine { albumId: String -> call { core.albumLinksJson(albumId) } }
+
+    AsyncFunction("stopAlbumLink") Coroutine { linkId: String -> call { core.stopAlbumLink(linkId) } }
+
+    AsyncFunction("answerAlbumRequest") Coroutine { albumId: String, account: String, accept: Boolean ->
+      call { core.answerAlbumRequest(albumId, account, accept) }
+    }
+
+    AsyncFunction("peekAlbumLink") Coroutine { link: String -> call { core.peekAlbumLinkJson(link) } }
+
+    AsyncFunction("askForAlbum") Coroutine { link: String -> call { core.askForAlbum(link) } }
+
+    AsyncFunction("cancelAlbumAsk") Coroutine { id: String -> call { core.cancelAlbumAsk(id) } }
 
     /** The gateway new links are made with; null: none is set up. */
     AsyncFunction("shareGateway") Coroutine { -> call { core.shareGateway() } }
@@ -407,6 +506,7 @@ private fun ShareLinkInfo.toMap() =
     "bytes" to bytes.toDouble(),
     "madeOn" to madeOn,
     "expired" to expired,
+    "direct" to direct,
   )
 
 /** What Android knows about a file that the core does not. */
@@ -531,3 +631,6 @@ internal object Media {
     return uri.toString()
   }
 }
+
+private fun imported(done: uniffi.ursa_ffi.Imported): Map<String, Any> =
+  mapOf("added" to done.items.size, "already" to done.already.toInt())
