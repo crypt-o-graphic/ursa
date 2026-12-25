@@ -189,6 +189,14 @@ declare class UrsaCoreModule extends NativeModule<Events> {
   uploadStaged(uri: string, meta: UploadMeta, task: string): Promise<LibraryItem>;
   /** Writes every staged upload into the library in one change. Resolves with how many. */
   commitUploads(): Promise<number>;
+  /** Long work is running: keep the process going off screen, with a notification. For `src/core/running.ts`. */
+  workRunning(title: string, done: number, total: number, upload: boolean): void;
+  workStopped(): void;
+  /** Resolves after `ms`, once there is a network. Works off screen, where JavaScript timers do not run. */
+  waitForNetwork(ms: number): Promise<void>;
+  /** Keeps read access to picked documents (content:// URIs) after the app is swiped away or restarted. */
+  keepAccess(uris: string[]): void;
+  releaseAccess(uri: string): void;
   download(fileId: string, name: string, task: string): Promise<string>;
   saveToDevice(fileUri: string, name: string, mime: string): Promise<string>;
   /** Opens a downloaded file in the app that handles its type. */

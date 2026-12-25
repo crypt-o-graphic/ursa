@@ -3,6 +3,7 @@ import { type Imported, type LibraryItem, Ursa, withProgress } from 'ursa-core';
 import { plural } from '@/format';
 
 import { loadLibrary } from './library';
+import { asWork } from './running';
 import { createStore, singleFlight, useStore } from './state';
 import { log } from './telemetry';
 
@@ -222,6 +223,15 @@ export async function leaveAlbum(id: string) {
 type OnProgress = (fraction: number) => void;
 const fraction = (on?: OnProgress) => (done: number, total: number) => on?.(total > 0 ? done / total : 0);
 
+/** Copies into the library, going on when the app leaves the screen. */
+const adding = (run: (progress: (done: number, total: number) => void) => Promise<Imported>, onProgress?: OnProgress) =>
+  asWork('Adding to your library', (progress) =>
+    run((done, total) => {
+      progress(done, total);
+      fraction(onProgress)(done, total);
+    }),
+  );
+
 /** What copying someone's files into the library did, in words. */
 export function importedText({ added, already }: Imported): string {
   const had = `${already} ${already === 1 ? 'was' : 'were'} already in your library`;
@@ -231,7 +241,7 @@ export function importedText({ added, already }: Imported): string {
 
 /** Copies other people's files from an album into the library, but for those it has. */
 export async function importAlbum(id: string, keys: string[], onProgress?: OnProgress): Promise<Imported> {
-  const n = await withProgress((task) => Ursa.importAlbum(id, keys, null, task), fraction(onProgress));
+  const n = await adding((progress) => withProgress((task) => Ursa.importAlbum(id, keys, null, task), progress), onProgress);
   await loadLibrary({ fromNodes: false });
   // Its files now show as had.
   await reload().catch(() => {});
@@ -245,7 +255,7 @@ export async function openLink(url: string, passphrase: string | null): Promise<
 }
 
 export async function importLink(link: OpenedLink, files: number[], onProgress?: OnProgress): Promise<Imported> {
-  const n = await withProgress((task) => Ursa.importLink(link.link_id, files, null, task), fraction(onProgress));
+  const n = await adding((progress) => withProgress((task) => Ursa.importLink(link.link_id, files, null, task), progress), onProgress);
   await loadLibrary({ fromNodes: false });
   return n;
 }

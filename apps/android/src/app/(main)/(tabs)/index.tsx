@@ -161,7 +161,7 @@ export default function Photos() {
             <Empty
               icon="photo-library"
               title="No photos yet"
-              body={backup ? 'New photos on this phone are backed up while Ursa is open.' : 'Back up this phone’s photos, or pick some to upload.'}
+              body={backup ? 'New photos on this phone are backed up when you open Ursa.' : 'Back up this phone’s photos, or pick some to upload.'}
               action={
                 <View style={{ gap: 8, marginTop: 8 }}>
                   {!backup ? <Button label="Turn on backup" icon="cloud-upload" onPress={() => router.push('/backup')} /> : null}
